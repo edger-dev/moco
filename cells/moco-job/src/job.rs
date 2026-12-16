@@ -142,6 +142,11 @@ pub struct JobRequest {
     /// (a later name overrides an earlier one). The port variable, when the
     /// node allocates one, is set after these: it is the node's to set.
     pub env: Vec<(String, String)>,
+    /// Variables composed in-process by the hosting daemon itself (never
+    /// exposed on the wire). Under governance, `JobRegistry::start` accepts
+    /// these only when every variable name is in the registry's
+    /// `with_allowed_node_env` allowlist; client-supplied `env` stays refused.
+    pub(crate) node_env: Vec<(String, String)>,
     /// The declared machine-lens sidecar, relative to the job's directory.
     pub machine_file: String,
     /// What is in it.
@@ -173,6 +178,7 @@ impl JobRequest {
             port_env: String::new(),
             human_view: crate::lens::HumanView::Logs,
             env: Vec::new(),
+            node_env: Vec::new(),
             machine_file: String::new(),
             machine_format: String::new(),
             limits: crate::stats::Limits::default(),
@@ -218,6 +224,15 @@ impl JobRequest {
     // implements: adhoc-start-carries-env-and-view
     pub fn with_env(mut self, env: Vec<(String, String)>) -> Self {
         self.env = env;
+        self
+    }
+
+    /// Set hosting-daemon-composed variables for the job (in-process only,
+    /// never accepted over the wire). Under governance, `JobRegistry::start`
+    /// permits only names explicitly declared via
+    /// [`crate::JobRegistry::with_allowed_node_env`].
+    pub fn with_node_env(mut self, env: Vec<(String, String)>) -> Self {
+        self.node_env = env;
         self
     }
 

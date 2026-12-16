@@ -463,3 +463,67 @@ fn a_governed_node_refuses_a_start_carrying_an_environment() {
         "an allowed argv with an environment must not run"
     );
 }
+
+#[test]
+fn governed_registry_accepts_allowlisted_node_env_and_still_rejects_client_or_unlisted_env() {
+    let rules = RuleSet::from_seed(SeedConfig {
+        allow: vec![vec![
+            "sh".into(),
+            "-c".into(),
+            "printf %s \"$KUDO_PUPPET_CONTROLLER_FILE\"".into(),
+        ]],
+        deny: vec![vec!["echo".into(), "barred".into()]],
+    });
+    let reg = JobRegistry::with_policy(NodePolicy::new(rules, root()))
+        .unwrap()
+        .with_allowed_node_env(["KUDO_PUPPET_CONTROLLER_FILE"]);
+
+    // Allowlisted node_env passes the normal gate and reaches the process.
+    let ok_job = JobRequest::new(
+        ["sh", "-c", "printf %s \"$KUDO_PUPPET_CONTROLLER_FILE\""],
+        root(),
+    )
+    .with_node_env(vec![(
+        "KUDO_PUPPET_CONTROLLER_FILE".into(),
+        "/tmp/ctrl-file".into(),
+    )]);
+    let id = reg.start(ok_job).unwrap();
+    let outcome = reg.wait(&id).unwrap();
+    assert_eq!(outcome.status, JobStatus::Done { code: 0 });
+    let tail = reg.tail(&id, 0).unwrap();
+    assert_eq!(String::from_utf8_lossy(&tail.bytes), "/tmp/ctrl-file");
+
+    // Denied argv with allowlisted node_env is still Denied by the gate.
+    let denied = JobRequest::new(["echo", "barred"], root()).with_node_env(vec![(
+        "KUDO_PUPPET_CONTROLLER_FILE".into(),
+        "/tmp/ctrl-file".into(),
+    )]);
+    let denied_id = reg.start(denied).unwrap();
+    let denied_outcome = reg.wait(&denied_id).unwrap();
+    assert!(matches!(denied_outcome.status, JobStatus::Denied { .. }));
+
+    // Unlisted node_env is refused.
+    let bad_node_env = JobRequest::new(
+        ["sh", "-c", "printf %s \"$KUDO_PUPPET_CONTROLLER_FILE\""],
+        root(),
+    )
+    .with_node_env(vec![("PATH".into(), "/planted/bin".into())]);
+    assert!(matches!(
+        reg.start(bad_node_env),
+        Err(JobError::EnvUnderGovernance)
+    ));
+
+    // Client-supplied with_env is STILL refused even for an allowlisted name.
+    let client_env = JobRequest::new(
+        ["sh", "-c", "printf %s \"$KUDO_PUPPET_CONTROLLER_FILE\""],
+        root(),
+    )
+    .with_env(vec![(
+        "KUDO_PUPPET_CONTROLLER_FILE".into(),
+        "/tmp/client-spoof".into(),
+    )]);
+    assert!(matches!(
+        reg.start(client_env),
+        Err(JobError::EnvUnderGovernance)
+    ));
+}

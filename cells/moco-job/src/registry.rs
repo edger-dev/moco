@@ -803,6 +803,11 @@ pub struct JobRegistry {
     /// engine call out to the system and drift from the mesh's own idea of what
     /// this node is named — which is the identity that actually routes.
     node: String,
+    /// Variable names the hosting daemon itself may attach via
+    /// [`JobRequest::with_node_env`] on a governed [`JobRegistry::start`].
+    /// Empty by default; client-supplied `JobRequest::with_env` is never
+    /// permitted under governance regardless of this allowlist.
+    node_env_allowlist: std::collections::BTreeSet<String>,
 }
 
 impl JobRegistry {
@@ -827,6 +832,7 @@ impl JobRegistry {
             kill_grace: DEFAULT_KILL_GRACE,
             pty_holder: None,
             node: String::new(),
+            node_env_allowlist: std::collections::BTreeSet::new(),
         })
     }
 
@@ -848,7 +854,21 @@ impl JobRegistry {
             kill_grace: DEFAULT_KILL_GRACE,
             pty_holder: None,
             node: String::new(),
+            node_env_allowlist: std::collections::BTreeSet::new(),
         })
+    }
+
+    /// Allow the hosting daemon itself to pass the named variables through
+    /// [`JobRequest::with_node_env`] on governed [`JobRegistry::start`] calls.
+    /// Client-supplied [`JobRequest::with_env`] remains rejected under governance.
+    pub fn with_allowed_node_env<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.node_env_allowlist
+            .extend(names.into_iter().map(Into::into));
+        self
     }
 
     /// Point this registry at a node's shared job directory, **re-adopting**
@@ -2218,11 +2238,21 @@ impl JobRegistry {
             return Err(JobError::EmptyArgv);
         }
         // The rule-set matches argv alone; variables could change what an
-        // allowed argv runs (PATH, LD_PRELOAD, …). Fail closed until the
-        // rule-set can speak about them.
+        // allowed argv runs (PATH, LD_PRELOAD, …). Fail closed for client
+        // `env`; allow hosting-daemon `node_env` only for names explicitly
+        // declared on `with_allowed_node_env`.
         // implements: adhoc-start-carries-env-and-view
-        if self.policy.is_some() && !vouched && !req.env.is_empty() {
-            return Err(JobError::EnvUnderGovernance);
+        if self.policy.is_some() && !vouched {
+            if !req.env.is_empty() {
+                return Err(JobError::EnvUnderGovernance);
+            }
+            if req
+                .node_env
+                .iter()
+                .any(|(k, _)| !self.node_env_allowlist.contains(k))
+            {
+                return Err(JobError::EnvUnderGovernance);
+            }
         }
 
         // Confine the cwd before anything else: a request that cannot name a
@@ -2264,6 +2294,9 @@ impl JobRegistry {
 
         let (capture, capture_write, capture_read) = Self::create_capture(&inner, &id)?;
 
+        let mut effective_env = req.env.clone();
+        effective_env.extend(req.node_env.iter().cloned());
+
         let request = JobRequest {
             argv: req.argv,
             cwd,
@@ -2275,7 +2308,8 @@ impl JobRegistry {
             port: req.port,
             port_env: req.port_env.clone(),
             human_view: req.human_view,
-            env: req.env.clone(),
+            env: effective_env.clone(),
+            node_env: Vec::new(),
             machine_file: req.machine_file.clone(),
             machine_format: req.machine_format.clone(),
             limits: req.limits,
@@ -2310,7 +2344,7 @@ impl JobRegistry {
             port: req.port.unwrap_or(0),
             port_env: req.port_env.clone(),
             human_view: req.human_view,
-            env: req.env.clone(),
+            env: effective_env,
             pty_input: None,
             inputs: 0,
             input_bytes: 0,
