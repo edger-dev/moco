@@ -1,0 +1,446 @@
+//! Unit and in-process TCP hub integration tests for `moco-hub`.
+//!
+//! implements: 092da5999ea52111bfd59c17a541748aa3c2b1988960549f25e35c31b950126b@092da5999ea52111bfd59c17a541748aa3c2b1988960549f25e35c31b950126b
+//! implements: 3aa206d0a5ecd433ea159c78d3176934e98adef12bcca380b42ccf2b1ced591b@3aa206d0a5ecd433ea159c78d3176934e98adef12bcca380b42ccf2b1ced591b
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use hub::{HubListener, ServedHub};
+use hub_protocol::service::ConsumerApiClient;
+use hub_protocol::{
+    ConnectorKind, HubEvent, LinkLabel, LinkSelector, NodeError, NodeId, RouteError, RoutedCall,
+};
+use moco_hub::{
+    ByteDispatchConnector, FleetStatusPublisher, IncusConnector, NixConnector, RepoConnector,
+    SharedConnector, fleet_topic, status_trigger_channel,
+};
+use moco_incus::{ContainerKind, ContainerState, IncusConfig, IncusEngine};
+use moco_nix::{NixConfig, NixEngine, NixStatus, Platform};
+use moco_repo::{RepoConfig, RepoEngine};
+use node::connector::Connector as _;
+use node::{Connectors, HubEndpoint, NodeConfig};
+use tempfile::TempDir;
+
+const INCUS_FIXTURE: &str = r#"[
+  {
+    "name": "yolo",
+    "status": "Running",
+    "config": { "image.os": "NixOS" },
+    "state": {
+      "status": "Running",
+      "network": {
+        "eth0": {
+          "type": "broadcast",
+          "addresses": [
+            { "family": "inet", "address": "10.0.10.20", "netmask": "24", "scope": "global" }
+          ]
+        }
+      }
+    },
+    "snapshots": [
+      { "name": "snap0", "created_at": "2026-12-20T00:00:00Z" }
+    ]
+  }
+]"#;
+
+#[allow(clippy::expect_used, reason = "test harness helper")]
+fn run_git(cwd: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test User")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test User")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[allow(clippy::expect_used, reason = "test harness helper")]
+fn setup_test_engines() -> (
+    TempDir,
+    PathBuf,
+    Arc<RepoEngine>,
+    Arc<NixEngine>,
+    Arc<IncusEngine>,
+) {
+    let dir = TempDir::new().expect("tempdir");
+
+    // 1. Bare remote + local git repo on main.
+    let bare = dir.path().join("remote.git");
+    let local = dir.path().join("moco");
+    std::fs::create_dir(&bare).expect("mkdir bare");
+    run_git(&bare, &["init", "--bare", "--initial-branch=main"]);
+    run_git(
+        dir.path(),
+        &[
+            "clone",
+            bare.to_str().expect("utf8"),
+            local.to_str().expect("utf8"),
+        ],
+    );
+    run_git(&local, &["checkout", "-B", "main"]);
+    std::fs::write(local.join("README.md"), "moco\n").expect("write readme");
+    run_git(&local, &["add", "README.md"]);
+    run_git(&local, &["commit", "-m", "init repo"]);
+    run_git(&local, &["push", "-u", "origin", "main"]);
+
+    let repo_engine = Arc::new(RepoEngine::new(vec![RepoConfig {
+        name: "moco".into(),
+        path: local.to_string_lossy().into_owned(),
+        branch: "main".into(),
+        auto_sync: true,
+    }]));
+
+    // 2. NixOS profile symlink tree.
+    let sys_profiles = dir.path().join("nix-profiles");
+    std::fs::create_dir(&sys_profiles).expect("mkdir nix-profiles");
+    let store_path =
+        "/nix/store/wygfia4srpscy67q3ih1dn5n1b4gbqwl-nixos-system-yolo-lxc-27.05.20261209.a349d4b";
+    let current_system = dir.path().join("current-system");
+    symlink(store_path, &current_system).expect("symlink current-system");
+    symlink(store_path, sys_profiles.join("system-36-link")).expect("symlink 36");
+
+    let nix_engine = Arc::new(NixEngine::new(NixConfig {
+        platform: Platform::NixOS,
+        current_system: Some(current_system),
+        system_profiles_dir: Some(sys_profiles),
+        home_manager_profile: None,
+        auto_update: true,
+    }));
+
+    // 3. Fake incus binary script.
+    let fixture = dir.path().join("incus.json");
+    std::fs::write(&fixture, INCUS_FIXTURE).expect("write fixture");
+    let fake_incus = dir.path().join("fake-incus");
+    std::fs::write(
+        &fake_incus,
+        format!("#!/bin/sh\ncat '{}'\n", fixture.display()),
+    )
+    .expect("write fake-incus");
+    std::fs::set_permissions(&fake_incus, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake-incus");
+
+    let mut self_node_ids = BTreeMap::new();
+    self_node_ids.insert("yolo".to_string(), "node-yolo".to_string());
+    let incus_engine = Arc::new(IncusEngine::new(IncusConfig {
+        self_node_ids,
+        incus_bin: Some(fake_incus),
+    }));
+
+    (dir, bare, repo_engine, nix_engine, incus_engine)
+}
+
+#[allow(clippy::expect_used, reason = "test harness helper")]
+fn owned(got: vox::SelfRef<HubEvent>) -> HubEvent {
+    let mut out = None;
+    let _ = got.map(|e| out = Some(e));
+    out.expect("event")
+}
+
+#[allow(clippy::expect_used, reason = "test harness helper")]
+async fn recv_event(rx: &mut vox::Rx<HubEvent>) -> HubEvent {
+    owned(
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("event arrived in time")
+            .expect("vox rx ok")
+            .expect("stream still open"),
+    )
+}
+
+#[allow(clippy::expect_used, reason = "test harness helper")]
+async fn consumer_tcp(addr: &str) -> ConsumerApiClient {
+    let socket = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect tcp");
+    vox::initiator_on(vox::transport::tcp::StreamLink::tcp(socket))
+        .establish_connection()
+        .await
+        .expect("consumer establish")
+        .open_lane()
+        .await
+        .expect("open ConsumerApi lane")
+}
+
+#[test]
+fn connectors_expose_descriptors_dispatch_and_map_errors_to_rejected() {
+    let (_dir, _bare, repo_engine, nix_engine, incus_engine) = setup_test_engines();
+
+    let repo = RepoConnector::new("repo-0", repo_engine);
+    let nix = NixConnector::new("nix-0", nix_engine);
+    let incus = IncusConnector::new("incus-0", incus_engine);
+
+    assert_eq!(repo.descriptor().id, "repo-0");
+    assert_eq!(repo.descriptor().kind, ConnectorKind::Other("repo".into()));
+    assert_eq!(nix.descriptor().id, "nix-0");
+    assert_eq!(nix.descriptor().kind, ConnectorKind::Other("nix".into()));
+    assert_eq!(incus.descriptor().id, "incus-0");
+    assert_eq!(
+        incus.descriptor().kind,
+        ConnectorKind::Other("incus".into())
+    );
+
+    let repo_bytes = repo.call("status", b"{}").expect("repo status");
+    let repo_reply: moco_repo::wire::StatusReply =
+        moco_repo::wire::decode(&repo_bytes).expect("decode repo reply");
+    assert_eq!(repo_reply.repos.len(), 1);
+    assert_eq!(repo_reply.repos[0].name, "moco");
+
+    let nix_bytes = nix.call("status", b"{}").expect("nix status");
+    let nix_reply: NixStatus = moco_nix::wire::decode(&nix_bytes).expect("decode nix reply");
+    assert_eq!(nix_reply.platform, Platform::NixOS);
+    assert_eq!(nix_reply.system.expect("system gen").generation, 36);
+
+    let incus_bytes = incus.call("status", b"{}").expect("incus status");
+    let incus_reply: moco_incus::wire::StatusReply =
+        moco_incus::wire::decode(&incus_bytes).expect("decode incus reply");
+    assert_eq!(incus_reply.containers.len(), 1);
+    assert_eq!(incus_reply.containers[0].name, "yolo");
+    assert_eq!(incus_reply.containers[0].kind, ContainerKind::NixOS);
+
+    // Unknown methods map to NodeError::Rejected verbatim.
+    for (name, err) in [
+        ("repo", repo.call("push", b"{}").expect_err("repo reject")),
+        ("nix", nix.call("rebuild", b"{}").expect_err("nix reject")),
+        (
+            "incus",
+            incus.call("delete", b"{}").expect_err("incus reject"),
+        ),
+    ] {
+        assert!(
+            matches!(err, NodeError::Rejected(ref msg) if !msg.is_empty()),
+            "{name} unknown method must return NodeError::Rejected, got {err:?}"
+        );
+    }
+
+    // Generic ByteDispatchConnector mounts arbitrary dispatch closures.
+    let custom = ByteDispatchConnector::new(
+        "custom-0",
+        ConnectorKind::Other("custom".into()),
+        |method, _payload| match method {
+            "ping" => Ok(b"pong".to_vec()),
+            other => Err(format!("unknown method `{other}`")),
+        },
+    );
+    assert_eq!(custom.call("ping", b"{}").expect("ping"), b"pong");
+    assert!(matches!(
+        custom.call("nope", b"{}").expect_err("nope"),
+        NodeError::Rejected(ref msg) if msg.contains("nope")
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn routed_rpc_and_retained_status_replay_over_real_tcp_hub() {
+    let (dir, bare, repo_engine, nix_engine, incus_engine) = setup_test_engines();
+
+    // Spin up a real Slice 0 Hub + TCP listener.
+    let hub = ServedHub::new();
+    let listener = HubListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tcp hub");
+    let addr = listener.local_addr().to_string();
+    let hub_task = tokio::spawn(listener.serve(hub));
+
+    // Wire connectors + FleetStatusPublisher sharing the same Arc<dyn Connector> instances.
+    let (trigger, mut trigger_rx) = status_trigger_channel();
+    let repo: Arc<dyn node::connector::Connector> =
+        Arc::new(RepoConnector::new("repo-0", repo_engine).with_post_fetch_trigger(trigger));
+    let nix: Arc<dyn node::connector::Connector> = Arc::new(NixConnector::new("nix-0", nix_engine));
+    let incus: Arc<dyn node::connector::Connector> =
+        Arc::new(IncusConnector::new("incus-0", incus_engine));
+
+    let mut connectors = Connectors::new();
+    connectors.register(Box::new(SharedConnector(Arc::clone(&repo))));
+    connectors.register(Box::new(SharedConnector(Arc::clone(&nix))));
+    connectors.register(Box::new(SharedConnector(Arc::clone(&incus))));
+    let descriptors = connectors.descriptors();
+    let connectors = Arc::new(connectors);
+
+    let node_id = "fleet-node-1";
+    let publisher = Arc::new(
+        FleetStatusPublisher::new(node_id)
+            .with_cell("repo", Arc::clone(&repo))
+            .with_cell("nix", Arc::clone(&nix))
+            .with_cell("incus", Arc::clone(&incus)),
+    );
+
+    let endpoint = HubEndpoint(format!("tcp://{addr}"));
+    let node_cfg = NodeConfig::new(
+        NodeId(node_id.to_string()),
+        LinkLabel::stable(),
+        Some(endpoint.clone()),
+        descriptors,
+        "0.1.0-dev".to_string(),
+    )
+    .expect("node config");
+
+    let link = node::tcp::dial(&endpoint)
+        .await
+        .expect("dial ok")
+        .expect("tcp connected");
+    let connection = node::serve_and_register_with(link, &node_cfg, Arc::clone(&connectors))
+        .await
+        .expect("serve and register");
+
+    // Start the FleetStatusPublisher loop on the connected node's ConsumerApi lane.
+    let pub_conn = connection.clone();
+    let pub_ref = Arc::clone(&publisher);
+    let pub_task = tokio::spawn(async move {
+        moco_hub::run_connected_session(
+            &pub_conn,
+            &pub_ref,
+            Duration::from_secs(60),
+            &mut trigger_rx,
+        )
+        .await
+    });
+
+    // Consumer #1: verify routed RPC calls over the real TCP hub.
+    let consumer = consumer_tcp(&addr).await;
+    let target = LinkSelector::node(NodeId(node_id.to_string()));
+
+    let repo_rpc = consumer
+        .route(
+            target.clone(),
+            RoutedCall {
+                connector: "repo-0".into(),
+                method: "status".into(),
+                payload: b"{}".to_vec(),
+            },
+        )
+        .await
+        .expect("route repo status");
+    let decoded_repo: moco_repo::wire::StatusReply =
+        moco_repo::wire::decode(&repo_rpc.payload).expect("decode routed repo status");
+    assert_eq!(decoded_repo.repos.len(), 1);
+    assert_eq!(decoded_repo.repos[0].behind, 0);
+
+    // Unknown method over routed RPC returns VoxError::User(RouteError::Node(NodeError::Rejected(_))).
+    let unknown_rpc = consumer
+        .route(
+            target.clone(),
+            RoutedCall {
+                connector: "nix-0".into(),
+                method: "switch".into(),
+                payload: b"{}".to_vec(),
+            },
+        )
+        .await
+        .expect_err("unknown method must be rejected");
+    assert!(
+        matches!(
+            unknown_rpc,
+            vox::VoxError::User(ref err) if matches!(err.as_ref(), RouteError::Node(NodeError::Rejected(_)))
+        ),
+        "expected RouteError::Node(NodeError::Rejected(_)), got {unknown_rpc:?}"
+    );
+
+    // Push a new upstream commit, then invoke `fetch` via routed RPC — this should
+    // both return `behind == 1` AND trigger an on-demand retained publish for `repo`.
+    let peer = dir.path().join("peer");
+    run_git(
+        dir.path(),
+        &[
+            "clone",
+            bare.to_str().expect("utf8"),
+            peer.to_str().expect("utf8"),
+        ],
+    );
+    std::fs::write(peer.join("new.txt"), "upstream\n").expect("write new");
+    run_git(&peer, &["add", "new.txt"]);
+    run_git(&peer, &["commit", "-m", "upstream change"]);
+    run_git(&peer, &["push", "origin", "main"]);
+
+    let fetch_payload = moco_repo::wire::encode(&moco_repo::wire::FetchRequest {
+        name: Some("moco".into()),
+    })
+    .expect("encode fetch req");
+    let fetch_rpc = consumer
+        .route(
+            target,
+            RoutedCall {
+                connector: "repo-0".into(),
+                method: "fetch".into(),
+                payload: fetch_payload,
+            },
+        )
+        .await
+        .expect("route fetch");
+    let decoded_fetch: moco_repo::wire::FetchReply =
+        moco_repo::wire::decode(&fetch_rpc.payload).expect("decode fetch reply");
+    assert_eq!(decoded_fetch.repos[0].behind, 1);
+
+    // Give the post-fetch on-demand publish a brief moment to land on the hub.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Disconnect the publisher/node completely before the late subscriber connects!
+    let _ = connection.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(3), pub_task)
+        .await
+        .expect("publisher task exited cleanly");
+
+    // Late Consumer #2 subscribes to `"fleet."` and must receive all 3 retained snapshots.
+    let late_consumer = consumer_tcp(&addr).await;
+    let (tx, mut rx) = vox::channel::<HubEvent>();
+    let sub_client = late_consumer.clone();
+    tokio::spawn(async move {
+        let _ = sub_client.subscribe_events("fleet.".to_string(), tx).await;
+    });
+
+    let hello = recv_event(&mut rx).await;
+    assert_eq!(hello.topic, hub_protocol::SUBSCRIBED_TOPIC);
+    assert!(!hello.retained);
+
+    let mut by_topic: BTreeMap<String, HubEvent> = BTreeMap::new();
+    for _ in 0..3 {
+        let ev = recv_event(&mut rx).await;
+        assert!(ev.retained, "replayed snapshot must have retained == true");
+        assert!(ev.ts_unix_ms >= 1, "hub must stamp ts_unix_ms >= 1");
+        assert_eq!(ev.publisher.as_deref(), Some(node_id));
+        by_topic.insert(ev.topic.clone(), ev);
+    }
+
+    let repo_ev = by_topic
+        .get(&fleet_topic(node_id, "repo"))
+        .expect("retained repo snapshot");
+    let repo_snap: moco_repo::wire::StatusReply =
+        moco_repo::wire::decode(&repo_ev.payload).expect("decode retained repo");
+    assert_eq!(repo_snap.repos.len(), 1);
+    assert_eq!(
+        repo_snap.repos[0].behind, 1,
+        "post-fetch trigger must have updated the retained repo snapshot"
+    );
+
+    let nix_ev = by_topic
+        .get(&fleet_topic(node_id, "nix"))
+        .expect("retained nix snapshot");
+    let nix_snap: NixStatus = moco_nix::wire::decode(&nix_ev.payload).expect("decode retained nix");
+    assert_eq!(nix_snap.platform, Platform::NixOS);
+    assert_eq!(nix_snap.system.expect("system gen").generation, 36);
+
+    let incus_ev = by_topic
+        .get(&fleet_topic(node_id, "incus"))
+        .expect("retained incus snapshot");
+    let incus_snap: moco_incus::wire::StatusReply =
+        moco_incus::wire::decode(&incus_ev.payload).expect("decode retained incus");
+    assert_eq!(incus_snap.containers.len(), 1);
+    assert_eq!(incus_snap.containers[0].state, ContainerState::Running);
+    assert_eq!(
+        incus_snap.containers[0].self_node_id.as_deref(),
+        Some("node-yolo")
+    );
+
+    hub_task.abort();
+}

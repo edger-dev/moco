@@ -1,0 +1,28 @@
+[package]
+name = "moco-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+# Leaf infrastructure composition root: zero kudo dependency.
+[dependencies]
+moco-hub = { path = "../moco-hub" }
+moco-repo = { path = "../../cells/moco-repo" }
+moco-nix = { path = "../../cells/moco-nix" }
+moco-incus = { path = "../../cells/moco-incus" }
+moco-job = { path = "../../cells/moco-job" }
+hub-protocol = { git = "file:///home/yj/agents/edger/hub", rev = "bfcea1a" }
+node = { git = "file:///home/yj/agents/edger/hub", rev = "bfcea1a" }
+facet = { workspace = true }
+facet-styx = { workspace = true }
+tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+tempfile = "3"

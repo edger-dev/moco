@@ -1,0 +1,212 @@
+//! TDD tests for `moco-node` Styx config loading, env overrides, and cell wiring.
+//!
+//! implements: 62ea666d62ca2690ff868af250f3e1c11779c075bf7f285a7023226f138cdb76@62ea666d62ca2690ff868af250f3e1c11779c075bf7f285a7023226f138cdb76
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use hub_protocol::ConnectorKind;
+use moco_nix::Platform;
+use moco_node::{ConfigError, DEFAULT_STATUS_INTERVAL_SECS, DaemonConfig, build_node};
+use tempfile::TempDir;
+
+fn env_map(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+    let map: BTreeMap<String, String> = pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+    move |k: &str| map.get(k).cloned()
+}
+
+#[test]
+fn loads_styx_config_file_and_applies_env_overrides() {
+    let dir = TempDir::new().expect("tempdir");
+    let cfg_path = dir.path().join("moco-node.styx");
+    std::fs::write(
+        &cfg_path,
+        r#"
+node_id "from-file"
+link "stable"
+hub_addr "tcp://127.0.0.1:15400"
+status_interval_secs 45
+repos (
+  { name "moco", path "/srv/moco", branch "main", auto_sync true }
+  { name "hub", path "/srv/hub" }
+)
+nix {
+  enabled true
+  platform "nixos"
+  current_system "/run/current-system"
+  system_profiles_dir "/nix/var/nix/profiles"
+  home_manager_profile "/home/yj/.local/state/nix/profiles/home-manager"
+  auto_update true
+}
+incus {
+  enabled true
+  incus_bin "/usr/bin/incus"
+  self_node_ids {
+    yolo "node-yolo"
+    sora "node-sora"
+  }
+}
+job {
+  enabled true
+  connector_id "jobs-0"
+}
+"#,
+    )
+    .expect("write styx config");
+
+    // File-only load.
+    let cfg = DaemonConfig::load_with_env(env_map(&[(
+        "MOCO_NODE_CONFIG",
+        cfg_path.to_str().expect("utf8"),
+    )]))
+    .expect("load styx config");
+    assert_eq!(cfg.node_id, "from-file");
+    assert_eq!(cfg.link, "stable");
+    assert_eq!(cfg.hub_addr, "tcp://127.0.0.1:15400");
+    assert_eq!(cfg.status_interval, Duration::from_secs(45));
+    assert_eq!(cfg.repos.len(), 2);
+    assert_eq!(cfg.repos[0].name, "moco");
+    assert!(cfg.repos[0].auto_sync);
+    assert_eq!(cfg.repos[1].branch, "main");
+    assert!(!cfg.repos[1].auto_sync);
+
+    let nix = cfg.nix.as_ref().expect("nix configured");
+    assert_eq!(nix.platform, Platform::NixOS);
+    assert!(nix.auto_update);
+
+    let incus = cfg.incus.as_ref().expect("incus configured");
+    assert_eq!(
+        incus.self_node_ids.get("yolo").map(String::as_str),
+        Some("node-yolo")
+    );
+    assert_eq!(
+        incus.self_node_ids.get("sora").map(String::as_str),
+        Some("node-sora")
+    );
+
+    // Env overrides take precedence over config file fields.
+    let overridden = DaemonConfig::load_with_env(env_map(&[
+        ("MOCO_NODE_CONFIG", cfg_path.to_str().expect("utf8")),
+        ("NODE_ID", "override-node"),
+        ("NODE_LINK", "backup"),
+        ("HUB_ADDR", "wss://hub.example.com/ws"),
+        ("HUB_AUTH_TOKEN", "secret-token"),
+        ("HUB_PRIVATE_KEY_FILE", "/etc/moco/node.key"),
+        ("MOCO_STATUS_INTERVAL_SECS", "15"),
+    ]))
+    .expect("load with env overrides");
+    assert_eq!(overridden.node_id, "override-node");
+    assert_eq!(overridden.link, "backup");
+    assert_eq!(overridden.hub_addr, "wss://hub.example.com/ws");
+    assert_eq!(overridden.auth_token.as_deref(), Some("secret-token"));
+    assert_eq!(
+        overridden
+            .private_key_file
+            .as_deref()
+            .and_then(|p| p.to_str()),
+        Some("/etc/moco/node.key")
+    );
+    assert_eq!(overridden.status_interval, Duration::from_secs(15));
+}
+
+#[test]
+fn env_only_config_uses_defaults_and_rejects_invalid_inputs() {
+    let minimal = DaemonConfig::load_with_env(env_map(&[
+        ("NODE_ID", "minimal-node"),
+        ("HUB_ADDR", "127.0.0.1:15400"),
+    ]))
+    .expect("env-only config");
+    assert_eq!(minimal.node_id, "minimal-node");
+    assert_eq!(minimal.link, "stable");
+    assert_eq!(
+        minimal.status_interval,
+        Duration::from_secs(DEFAULT_STATUS_INTERVAL_SECS)
+    );
+    assert!(minimal.nix.is_some());
+    assert!(minimal.incus.is_none());
+    assert!(minimal.job.is_none());
+
+    // Missing HUB_ADDR fails with ConfigError::MissingHub.
+    let missing_hub =
+        DaemonConfig::load_with_env(env_map(&[("NODE_ID", "n1")])).expect_err("missing hub");
+    assert!(matches!(missing_hub, ConfigError::MissingHub));
+
+    // Invalid interval fails cleanly.
+    let bad_interval = DaemonConfig::load_with_env(env_map(&[
+        ("HUB_ADDR", "127.0.0.1:15400"),
+        ("MOCO_STATUS_INTERVAL_SECS", "0"),
+    ]))
+    .expect_err("zero interval must fail");
+    assert!(matches!(bad_interval, ConfigError::InvalidEnv { .. }));
+
+    // Unsupported hub URL scheme fails fast.
+    let bad_scheme =
+        DaemonConfig::load_with_env(env_map(&[("HUB_ADDR", "http://127.0.0.1:15400")]))
+            .expect_err("http scheme must fail");
+    assert!(matches!(bad_scheme, ConfigError::InvalidValue { .. }));
+
+    // Malformed Styx config file fails with FileParse (never silently ignored).
+    let dir = TempDir::new().expect("tempdir");
+    let broken = dir.path().join("broken.styx");
+    std::fs::write(&broken, "node_id {{{ not valid styx").expect("write broken");
+    let parse_err = DaemonConfig::load_with_env(env_map(&[(
+        "MOCO_NODE_CONFIG",
+        broken.to_str().expect("utf8"),
+    )]))
+    .expect_err("broken styx must fail");
+    assert!(matches!(parse_err, ConfigError::FileParse { .. }));
+
+    // Missing Styx config file fails with FileRead.
+    let missing_file = DaemonConfig::load_with_env(env_map(&[(
+        "MOCO_NODE_CONFIG",
+        dir.path().join("missing.styx").to_str().expect("utf8"),
+    )]))
+    .expect_err("missing config file must fail");
+    assert!(matches!(missing_file, ConfigError::FileRead { .. }));
+}
+
+#[test]
+fn build_node_mounts_configured_connectors_and_publisher_cells() {
+    let dir = TempDir::new().expect("tempdir");
+    let cfg_path = dir.path().join("node.styx");
+    let job_dir = dir.path().join("jobs");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+node_id "wired-node"
+hub_addr "tcp://127.0.0.1:15400"
+nix {{ enabled true }}
+incus {{ enabled true }}
+job {{ enabled true, connector_id "jobs-0", state_dir "{}" }}
+"#,
+            job_dir.display()
+        ),
+    )
+    .expect("write config");
+
+    let cfg = DaemonConfig::load_with_env(env_map(&[(
+        "MOCO_NODE_CONFIG",
+        cfg_path.to_str().expect("utf8"),
+    )]))
+    .expect("load config");
+
+    let wired = build_node(&cfg).expect("build node");
+    assert_eq!(wired.node_config.node.0, "wired-node");
+    let kinds: Vec<ConnectorKind> = wired
+        .node_config
+        .connectors
+        .iter()
+        .map(|d| d.kind.clone())
+        .collect();
+    assert!(kinds.contains(&ConnectorKind::Other("repo".into())));
+    assert!(kinds.contains(&ConnectorKind::Other("nix".into())));
+    assert!(kinds.contains(&ConnectorKind::Other("incus".into())));
+    assert!(kinds.contains(&ConnectorKind::ProcessManager));
+
+    let pub_cells = wired.publisher.cell_names();
+    assert_eq!(pub_cells, vec!["repo", "nix", "incus"]);
+}
