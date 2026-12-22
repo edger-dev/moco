@@ -208,8 +208,16 @@ fn wire_dispatch_round_trips_status_fetch_and_rejects_unknown_or_malformed() {
     assert_eq!(fetch_reply.repos.len(), 1);
     assert_eq!(fetch_reply.repos[0].name, "moco");
 
-    let unknown_err = wire::dispatch(&engine, "push", b"{}")
-        .expect_err("unknown method must be refused");
+    let fetch_all_req = wire::encode(&FetchRequest { name: None }).expect("encode fetch-all");
+    let fetch_all_raw =
+        wire::dispatch(&engine, "fetch", &fetch_all_req).expect("dispatch fetch-all");
+    let fetch_all_reply: FetchReply = wire::decode(&fetch_all_raw).expect("decode fetch-all reply");
+    assert_eq!(fetch_all_reply.repos.len(), 2);
+    assert!(fetch_all_reply.repos[0].last_error.is_none());
+    assert!(fetch_all_reply.repos[1].last_error.is_some());
+
+    let unknown_err =
+        wire::dispatch(&engine, "push", b"{}").expect_err("unknown method must be refused");
     assert!(matches!(unknown_err, WireError::UnknownMethod(ref m) if m == "push"));
 
     let bad_req = wire::dispatch(&engine, "fetch", b"not a valid styx expr{{{")

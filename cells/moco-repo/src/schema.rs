@@ -26,6 +26,6 @@ pub struct RepoStatus {
     pub ahead: u64,
     pub behind: u64,
     pub auto_sync: bool,
-    #[facet(default)]
+    #[facet(default, skip_serializing_if = Option::is_none)]
     pub last_error: Option<String>,
 }

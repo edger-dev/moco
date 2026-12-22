@@ -218,8 +218,8 @@ fn engine_and_wire_dispatch_round_trip_with_fake_incus_binary() {
     assert_eq!(reply.containers[1].kind, ContainerKind::OCI);
     assert_eq!(reply.containers[2].state, ContainerState::Frozen);
 
-    let unknown_err = wire::dispatch(&engine, "delete", b"{}")
-        .expect_err("unknown method must be refused");
+    let unknown_err =
+        wire::dispatch(&engine, "delete", b"{}").expect_err("unknown method must be refused");
     assert!(matches!(unknown_err, WireError::UnknownMethod(ref m) if m == "delete"));
 
     let bad_req = wire::dispatch(&engine, "status", b"broken{{{")

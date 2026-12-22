@@ -28,7 +28,10 @@ impl fmt::Display for RepoError {
         match self {
             RepoError::UnknownRepo { name, known } => {
                 if known.is_empty() {
-                    write!(f, "unknown repository `{name}` (no repositories configured)")
+                    write!(
+                        f,
+                        "unknown repository `{name}` (no repositories configured)"
+                    )
                 } else {
                     write!(
                         f,

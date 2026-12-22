@@ -14,9 +14,7 @@ pub use config::IncusConfig;
 pub use engine::IncusEngine;
 pub use error::IncusError;
 pub use parse::parse_incus_list_json;
-pub use schema::{
-    ContainerGenInfo, ContainerKind, ContainerState, ContainerStatus, SnapshotInfo,
-};
+pub use schema::{ContainerGenInfo, ContainerKind, ContainerState, ContainerStatus, SnapshotInfo};
 pub use wire::{METHODS, WireError, dispatch};
 
 use moco_core::{Cell, CellSpec, Func, FuncSpec};

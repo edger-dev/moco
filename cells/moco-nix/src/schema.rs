@@ -19,9 +19,9 @@ pub struct GenInfo {
     pub generation: u64,
     pub label: String,
     pub store_path: String,
-    #[facet(default)]
+    #[facet(default, skip_serializing_if = Option::is_none)]
     pub activated_at: Option<u64>,
-    #[facet(default)]
+    #[facet(default, skip_serializing_if = Option::is_none)]
     pub rev: Option<String>,
 }
 
@@ -29,11 +29,11 @@ pub struct GenInfo {
 #[derive(Facet, Debug, Clone, PartialEq, Eq)]
 pub struct NixStatus {
     pub platform: Platform,
-    #[facet(default)]
+    #[facet(default, skip_serializing_if = Option::is_none)]
     pub system: Option<GenInfo>,
-    #[facet(default)]
+    #[facet(default, skip_serializing_if = Option::is_none)]
     pub home_manager: Option<GenInfo>,
     pub auto_update: bool,
-    #[facet(default)]
+    #[facet(default, skip_serializing_if = Option::is_none)]
     pub active_job_id: Option<String>,
 }

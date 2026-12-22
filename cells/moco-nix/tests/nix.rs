@@ -31,8 +31,7 @@ fn nixos_reads_system_and_home_manager_generations_from_symlinks() {
         "/nix/store/pjc06zfyf0zh6llg56qi8haph1bd9mk5-nixos-system-yolo-lxc-27.05.20261201.1111111";
     let sys_store_36 =
         "/nix/store/wygfia4srpscy67q3ih1dn5n1b4gbqwl-nixos-system-yolo-lxc-27.05.20261209.a349d4b";
-    let hm_store_114 =
-        "/nix/store/qcznv0dgzn7cg4cry2v04k2c0sbpbpgr-home-manager-generation";
+    let hm_store_114 = "/nix/store/qcznv0dgzn7cg4cry2v04k2c0sbpbpgr-home-manager-generation";
 
     let current_system = run_dir.join("current-system");
     symlink(sys_store_36, &current_system).expect("symlink current-system");
@@ -110,8 +109,7 @@ fn standalone_hm_reads_only_home_manager_and_handles_missing_links() {
     let hm_profiles = dir.path().join("hm");
     std::fs::create_dir_all(&hm_profiles).expect("mkdir hm");
 
-    let hm_store =
-        "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-home-manager-generation";
+    let hm_store = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-home-manager-generation";
     symlink(hm_store, hm_profiles.join("home-manager-9-link")).expect("symlink hm 9");
     let hm_profile = hm_profiles.join("home-manager");
     symlink("home-manager-9-link", &hm_profile).expect("symlink hm");
@@ -182,8 +180,8 @@ fn wire_dispatch_round_trips_status_and_rejects_unknown_or_malformed() {
     assert_eq!(sys.generation, 12);
     assert_eq!(sys.rev.as_deref(), Some("cafebabe"));
 
-    let unknown_err = wire::dispatch(&engine, "rebuild", b"{}")
-        .expect_err("unknown method must be refused");
+    let unknown_err =
+        wire::dispatch(&engine, "rebuild", b"{}").expect_err("unknown method must be refused");
     assert!(matches!(unknown_err, WireError::UnknownMethod(ref m) if m == "rebuild"));
 
     let bad_req = wire::dispatch(&engine, "status", b"not valid styx{{{")

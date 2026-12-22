@@ -27,7 +27,7 @@ pub enum ContainerKind {
 #[derive(Facet, Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotInfo {
     pub name: String,
-    #[facet(default)]
+    #[facet(default, skip_serializing_if = Option::is_none)]
     pub created_at: Option<String>,
 }
 
@@ -37,9 +37,9 @@ pub struct ContainerGenInfo {
     pub generation: u64,
     pub label: String,
     pub store_path: String,
-    #[facet(default)]
+    #[facet(default, skip_serializing_if = Option::is_none)]
     pub activated_at: Option<u64>,
-    #[facet(default)]
+    #[facet(default, skip_serializing_if = Option::is_none)]
     pub rev: Option<String>,
 }
 
@@ -50,9 +50,9 @@ pub struct ContainerStatus {
     pub state: ContainerState,
     pub ips: Vec<String>,
     pub kind: ContainerKind,
-    #[facet(default)]
+    #[facet(default, skip_serializing_if = Option::is_none)]
     pub self_node_id: Option<String>,
-    #[facet(default)]
+    #[facet(default, skip_serializing_if = Option::is_none)]
     pub nixos_gen: Option<ContainerGenInfo>,
     pub snapshots: Vec<SnapshotInfo>,
 }

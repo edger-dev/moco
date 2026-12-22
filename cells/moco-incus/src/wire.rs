@@ -2,6 +2,7 @@
 //!
 //! implements: fed7285e600f2b1f2dc5d3eecc5aed94c2c30271fa59ca0b34232b9081720eaa@fed7285e600f2b1f2dc5d3eecc5aed94c2c30271fa59ca0b34232b9081720eaa
 //! implements: 3aa206d0a5ecd433ea159c78d3176934e98adef12bcca380b42ccf2b1ced591b@3aa206d0a5ecd433ea159c78d3176934e98adef12bcca380b42ccf2b1ced591b
+//! task: 5de81807ed449492944380b7075d8b50c8f146235ae42addfa673bbd66a14189@83d377332b86047ccc561ec9828ed228e8f8904bcb040872f7c43e07a517e461
 
 use facet::Facet;
 
@@ -71,11 +72,30 @@ pub fn decode<T: Facet<'static>>(bytes: &[u8]) -> Result<T, String> {
     facet_styx::from_str_expr::<T>(text.trim()).map_err(|e| e.to_string())
 }
 
+fn read<T: Facet<'static>>(method: &str, bytes: &[u8]) -> Result<T, WireError> {
+    decode(bytes).map_err(|detail| WireError::Request {
+        method: method.to_string(),
+        detail,
+    })
+}
+
+fn write<T: Facet<'static>>(method: &str, value: &T) -> Result<Vec<u8>, WireError> {
+    encode(value).map_err(|detail| WireError::Reply {
+        method: method.to_string(),
+        detail,
+    })
+}
+
 /// Dispatch one call against an [`IncusEngine`].
-pub fn dispatch(
-    _engine: &IncusEngine,
-    method: &str,
-    _request: &[u8],
-) -> Result<Vec<u8>, WireError> {
-    Err(WireError::UnknownMethod(method.to_string()))
+///
+/// Unknown methods are refused with [`WireError::UnknownMethod`].
+pub fn dispatch(engine: &IncusEngine, method: &str, request: &[u8]) -> Result<Vec<u8>, WireError> {
+    match method {
+        "status" => {
+            let _: StatusRequest = read(method, request)?;
+            let containers = engine.status()?;
+            write(method, &StatusReply { containers })
+        }
+        other => Err(WireError::UnknownMethod(other.to_string())),
+    }
 }
