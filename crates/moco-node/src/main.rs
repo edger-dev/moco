@@ -86,6 +86,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 failures = 0;
                 if let Err(err) = moco_hub::run_connected_session(
                     &connection,
+                    &wired.node_config,
                     &wired.publisher,
                     wired.status_interval,
                     &mut wired.trigger_rx,

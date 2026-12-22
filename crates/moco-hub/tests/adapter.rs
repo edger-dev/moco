@@ -300,6 +300,7 @@ async fn routed_rpc_and_retained_status_replay_over_real_tcp_hub() {
     let pub_task = tokio::spawn(async move {
         moco_hub::run_connected_session(
             &pub_conn,
+            &node_cfg,
             &pub_ref,
             Duration::from_secs(60),
             &mut trigger_rx,
@@ -442,5 +443,109 @@ async fn routed_rpc_and_retained_status_replay_over_real_tcp_hub() {
         Some("node-yolo")
     );
 
+    hub_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn authenticated_hub_accepts_retained_snapshots_from_the_publisher_session() {
+    let (_dir, _bare, repo_engine, nix_engine, incus_engine) = setup_test_engines();
+    let token = "fleet-secret";
+
+    // Auth-enforcing hub: every ConsumerApi call (including publish) needs the token.
+    let hub = ServedHub::new().with_auth_token(token);
+    let listener = HubListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tcp hub");
+    let addr = listener.local_addr().to_string();
+    let hub_task = tokio::spawn(listener.serve(hub));
+
+    let (trigger, mut trigger_rx) = status_trigger_channel();
+    let repo: Arc<dyn node::connector::Connector> =
+        Arc::new(RepoConnector::new("repo-0", repo_engine).with_post_fetch_trigger(trigger));
+    let nix: Arc<dyn node::connector::Connector> = Arc::new(NixConnector::new("nix-0", nix_engine));
+    let incus: Arc<dyn node::connector::Connector> =
+        Arc::new(IncusConnector::new("incus-0", incus_engine));
+
+    let mut connectors = Connectors::new();
+    connectors.register(Box::new(SharedConnector(Arc::clone(&repo))));
+    connectors.register(Box::new(SharedConnector(Arc::clone(&nix))));
+    connectors.register(Box::new(SharedConnector(Arc::clone(&incus))));
+    let descriptors = connectors.descriptors();
+    let connectors = Arc::new(connectors);
+
+    let node_id = "auth-node";
+    let publisher = Arc::new(
+        FleetStatusPublisher::new(node_id)
+            .with_cell("repo", Arc::clone(&repo))
+            .with_cell("nix", Arc::clone(&nix))
+            .with_cell("incus", Arc::clone(&incus)),
+    );
+
+    let endpoint = HubEndpoint(format!("tcp://{addr}"));
+    let node_cfg = NodeConfig::new(
+        NodeId(node_id.to_string()),
+        LinkLabel::stable(),
+        Some(endpoint.clone()),
+        descriptors,
+        "0.1.0-dev".to_string(),
+    )
+    .expect("node config")
+    .with_auth_token(token);
+
+    let link = node::tcp::dial(&endpoint)
+        .await
+        .expect("dial ok")
+        .expect("tcp connected");
+    let connection = node::serve_and_register_with(link, &node_cfg, Arc::clone(&connectors))
+        .await
+        .expect("serve and register under token auth");
+
+    let pub_conn = connection.clone();
+    let pub_ref = Arc::clone(&publisher);
+    let pub_cfg = node_cfg.clone();
+    let pub_task = tokio::spawn(async move {
+        moco_hub::run_connected_session(
+            &pub_conn,
+            &pub_cfg,
+            &pub_ref,
+            Duration::from_secs(60),
+            &mut trigger_rx,
+        )
+        .await
+    });
+
+    // Late authenticated subscriber must see all three retained snapshots,
+    // which proves the publisher's ConsumerApi lane got past token auth.
+    let late = consumer_tcp(&addr).await;
+    late.authenticate(token.into()).await.expect("auth ok");
+    let (tx, mut rx) = vox::channel::<hub_protocol::HubEvent>();
+    let sub = late.clone();
+    tokio::spawn(async move {
+        let _ = sub.subscribe_events("fleet.".to_string(), tx).await;
+    });
+    let hello = recv_event(&mut rx).await;
+    assert_eq!(hello.topic, hub_protocol::SUBSCRIBED_TOPIC);
+
+    let mut topics = Vec::new();
+    for _ in 0..3 {
+        let ev = recv_event(&mut rx).await;
+        assert!(ev.retained, "replayed snapshot must be retained");
+        assert_eq!(ev.publisher.as_deref(), Some(node_id));
+        topics.push(ev.topic);
+    }
+    topics.sort();
+    assert_eq!(
+        topics,
+        vec![
+            fleet_topic(node_id, "incus"),
+            fleet_topic(node_id, "nix"),
+            fleet_topic(node_id, "repo"),
+        ]
+    );
+
+    let _ = connection.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(3), pub_task)
+        .await
+        .expect("publisher exits on shutdown");
     hub_task.abort();
 }

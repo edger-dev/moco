@@ -21,6 +21,19 @@ pub fn fleet_topic(node_id: &str, cell: &str) -> String {
     format!("fleet.{node_id}.{cell}")
 }
 
+/// Log every failed publish outcome without stopping the publisher loop; the
+/// next tick or trigger retries.
+fn log_outcomes(node_id: &str, outcomes: &[PublishOutcome]) {
+    for outcome in outcomes {
+        if let Err(err) = &outcome.result {
+            eprintln!(
+                "moco-hub: publish failed for {node_id} cell `{}` topic `{}`: {err}",
+                outcome.cell, outcome.topic
+            );
+        }
+    }
+}
+
 /// Cloneable trigger handle used to request an immediate status publish (e.g. post-fetch).
 #[derive(Clone, Debug)]
 pub struct StatusTrigger {
@@ -186,7 +199,9 @@ impl FleetStatusPublisher {
         interval: Duration,
         trigger_rx: &mut StatusTriggerRx,
     ) {
-        let _ = self.publish_all(client).await;
+        let node_id = self.node_id.clone();
+        let initial = self.publish_all(client).await;
+        log_outcomes(&node_id, &initial);
 
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -198,15 +213,23 @@ impl FleetStatusPublisher {
             tokio::select! {
                 _ = connection.closed() => return,
                 _ = ticker.tick() => {
-                    let _ = self.publish_all(client).await;
+                    let outcomes = self.publish_all(client).await;
+                    log_outcomes(&self.node_id, &outcomes);
                 }
                 req = recv_trigger(&mut trigger_rx.rx), if triggers_open => {
                     match req {
                         Some(Some(cell)) => {
-                            let _ = self.publish_cell(client, &cell).await;
+                            if let Err(err) = self.publish_cell(client, &cell).await {
+                                eprintln!(
+                                    "moco-hub: publish failed for {} cell `{cell}` topic `{}`: {err}",
+                                    self.node_id,
+                                    self.topic_for(&cell)
+                                );
+                            }
                         }
                         Some(None) => {
-                            let _ = self.publish_all(client).await;
+                            let outcomes = self.publish_all(client).await;
+                            log_outcomes(&self.node_id, &outcomes);
                         }
                         None => {
                             triggers_open = false;
