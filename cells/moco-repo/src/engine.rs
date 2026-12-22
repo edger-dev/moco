@@ -38,6 +38,9 @@ impl RepoEngine {
     /// Run `git fetch` for one named repository (or all configured repositories
     /// when `name` is `None`), honoring inherited environment proxy variables,
     /// then return refreshed [`RepoStatus`] entries.
+    ///
+    /// Returns [`RepoError::UnknownRepo`] when a targeted name is not configured.
+    /// Git fetch failures are captured per-repository in [`RepoStatus::last_error`].
     pub fn fetch(&self, name: Option<&str>) -> Result<Vec<RepoStatus>, RepoError> {
         match name {
             Some(target) => {
@@ -49,25 +52,22 @@ impl RepoEngine {
                         name: target.to_string(),
                         known: self.repos.iter().map(|r| r.name.clone()).collect(),
                     })?;
-                run_git_fetch(repo)?;
-                Ok(vec![status_one(repo)])
+                Ok(vec![fetch_one(repo)])
             }
-            None => {
-                let mut out = Vec::with_capacity(self.repos.len());
-                for repo in &self.repos {
-                    match run_git_fetch(repo) {
-                        Ok(()) => out.push(status_one(repo)),
-                        Err(err) => {
-                            let mut st = status_one(repo);
-                            if st.last_error.is_none() {
-                                st.last_error = Some(err.to_string());
-                            }
-                            out.push(st);
-                        }
-                    }
-                }
-                Ok(out)
+            None => Ok(self.repos.iter().map(fetch_one).collect()),
+        }
+    }
+}
+
+fn fetch_one(repo: &RepoConfig) -> RepoStatus {
+    match run_git_fetch(repo) {
+        Ok(()) => status_one(repo),
+        Err(err) => {
+            let mut st = status_one(repo);
+            if st.last_error.is_none() {
+                st.last_error = Some(err.to_string());
             }
+            st
         }
     }
 }
@@ -125,7 +125,23 @@ fn run_git_fetch(repo: &RepoConfig) -> Result<(), RepoError> {
             detail: "repository path does not exist".to_string(),
         });
     }
-    git_run(repo, &["fetch", "--prune"]).map(|_| ())
+    if let Some(remote) = upstream_remote(repo) {
+        git_run(repo, &["fetch", "--prune", &remote]).map(|_| ())
+    } else {
+        git_run(repo, &["fetch", "--prune"]).map(|_| ())
+    }
+}
+
+fn upstream_remote(repo: &RepoConfig) -> Option<String> {
+    let branch = git_run(repo, &["symbolic-ref", "--short", "HEAD"]).ok()?;
+    let branch = branch.trim();
+    if branch.is_empty() {
+        return None;
+    }
+    let key = format!("branch.{branch}.remote");
+    let remote = git_run(repo, &["config", "--get", &key]).ok()?;
+    let remote = remote.trim();
+    (!remote.is_empty()).then(|| remote.to_string())
 }
 
 fn status_one(repo: &RepoConfig) -> RepoStatus {
@@ -148,16 +164,16 @@ fn status_one(repo: &RepoConfig) -> RepoStatus {
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
 
-    let branch = match git_run(repo, &["symbolic-ref", "--short", "HEAD"]) {
+    let (branch, detached) = match git_run(repo, &["symbolic-ref", "--short", "HEAD"]) {
         Ok(out) => {
             let trimmed = out.trim();
             if trimmed.is_empty() {
-                repo.branch.clone()
+                ("HEAD".to_string(), true)
             } else {
-                trimmed.to_string()
+                (trimmed.to_string(), false)
             }
         }
-        Err(_) => repo.branch.clone(),
+        Err(_) => ("HEAD".to_string(), true),
     };
 
     let porcelain = match git_run(repo, &["status", "--porcelain"]) {
@@ -166,7 +182,11 @@ fn status_one(repo: &RepoConfig) -> RepoStatus {
     };
     let dirty = !porcelain.trim().is_empty();
 
-    let (ahead, behind) = ahead_behind(repo, &branch);
+    let (ahead, behind) = if detached {
+        (0, 0)
+    } else {
+        ahead_behind(repo, &branch)
+    };
 
     RepoStatus {
         name: repo.name.clone(),

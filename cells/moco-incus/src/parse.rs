@@ -168,19 +168,17 @@ fn infer_kind(
     config: Option<&Map<String, Value>>,
     expanded: Option<&Map<String, Value>>,
 ) -> ContainerKind {
-    let has_oci_key = |map: Option<&Map<String, Value>>| {
-        map.is_some_and(|m| m.keys().any(|k| k.starts_with("oci.")))
-    };
-
-    if has_oci_key(config)
-        || has_oci_key(expanded)
-        || config_str(config, expanded, "image.type").is_some_and(|v| v.eq_ignore_ascii_case("oci"))
-        || config_str(config, expanded, "volatile.container.oci")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-        || config_str(config, expanded, "user.moco.kind")
-            .is_some_and(|v| v.eq_ignore_ascii_case("oci"))
-    {
-        return ContainerKind::OCI;
+    if let Some(explicit) = config_str(config, expanded, "user.moco.kind") {
+        let lower = explicit.to_ascii_lowercase();
+        if lower == "nixos" {
+            return ContainerKind::NixOS;
+        }
+        if lower == "oci" {
+            return ContainerKind::OCI;
+        }
+        if lower == "other" {
+            return ContainerKind::Other;
+        }
     }
 
     let is_nixos_hint = |key: &str| {
@@ -190,9 +188,21 @@ fn infer_kind(
     if is_nixos_hint("image.os")
         || is_nixos_hint("image.distribution")
         || is_nixos_hint("image.description")
-        || is_nixos_hint("user.moco.kind")
     {
         return ContainerKind::NixOS;
+    }
+
+    let has_oci_key = |map: Option<&Map<String, Value>>| {
+        map.is_some_and(|m| m.keys().any(|k| k.starts_with("oci.")))
+    };
+
+    if has_oci_key(config)
+        || has_oci_key(expanded)
+        || config_str(config, expanded, "image.type").is_some_and(|v| v.eq_ignore_ascii_case("oci"))
+        || config_str(config, expanded, "volatile.container.oci")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    {
+        return ContainerKind::OCI;
     }
 
     ContainerKind::Other

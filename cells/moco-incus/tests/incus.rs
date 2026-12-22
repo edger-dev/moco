@@ -226,3 +226,35 @@ fn engine_and_wire_dispatch_round_trip_with_fake_incus_binary() {
         .expect_err("malformed request must be refused");
     assert!(matches!(bad_req, WireError::Request { .. }));
 }
+
+#[test]
+fn infer_kind_prefers_nixos_and_explicit_kind_over_oci_keys() {
+    let fixture = r#"[
+      {
+        "name": "nixos-with-oci-key",
+        "status": "Running",
+        "config": {
+          "image.os": "NixOS",
+          "oci.cwd": "/app"
+        },
+        "state": { "status": "Running", "network": {} },
+        "snapshots": []
+      },
+      {
+        "name": "explicit-nixos",
+        "status": "Running",
+        "config": {
+          "user.moco.kind": "nixos",
+          "oci.entrypoint": "/bin/sh"
+        },
+        "state": { "status": "Running", "network": {} },
+        "snapshots": []
+      }
+    ]"#;
+
+    let containers =
+        parse_incus_list_json(fixture, &BTreeMap::new()).expect("parse nixos+oci fixture");
+    assert_eq!(containers.len(), 2);
+    assert_eq!(containers[0].kind, ContainerKind::NixOS);
+    assert_eq!(containers[1].kind, ContainerKind::NixOS);
+}

@@ -224,3 +224,59 @@ fn wire_dispatch_round_trips_status_fetch_and_rejects_unknown_or_malformed() {
         .expect_err("malformed request must be refused");
     assert!(matches!(bad_req, WireError::Request { .. }));
 }
+
+#[test]
+fn targeted_fetch_captures_git_failure_in_last_error() {
+    let (dir, bare, local) = setup_remote_and_clone();
+    // Point origin at a missing directory so `git fetch` fails while `status` still works.
+    let broken_remote = dir.path().join("gone.git");
+    run_git(
+        &local,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            broken_remote.to_str().expect("utf8 path"),
+        ],
+    );
+    let _ = bare;
+
+    let engine = RepoEngine::new(vec![RepoConfig {
+        name: "moco".into(),
+        path: local.to_string_lossy().into_owned(),
+        branch: "main".into(),
+        auto_sync: false,
+    }]);
+
+    let res = engine
+        .fetch(Some("moco"))
+        .expect("targeted fetch captures git failure in last_error instead of returning Err");
+    assert_eq!(res.len(), 1);
+    assert_eq!(res[0].name, "moco");
+    assert!(res[0].last_error.is_some());
+}
+
+#[test]
+fn status_reports_detached_head_with_zero_ahead_behind() {
+    let (_dir, _bare, local) = setup_remote_and_clone();
+    std::fs::write(local.join("extra.txt"), "extra\n").expect("write extra");
+    run_git(&local, &["add", "extra.txt"]);
+    run_git(&local, &["commit", "-m", "second commit"]);
+    let head = run_git(&local, &["rev-parse", "HEAD"]);
+    run_git(&local, &["checkout", "--detach", &head]);
+
+    let engine = RepoEngine::new(vec![RepoConfig {
+        name: "moco".into(),
+        path: local.to_string_lossy().into_owned(),
+        branch: "main".into(),
+        auto_sync: false,
+    }]);
+
+    let statuses = engine.status();
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].branch, "HEAD");
+    assert_eq!(statuses[0].head_sha, head);
+    assert_eq!(statuses[0].ahead, 0);
+    assert_eq!(statuses[0].behind, 0);
+    assert!(statuses[0].last_error.is_none());
+}
