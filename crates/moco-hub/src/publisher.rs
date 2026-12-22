@@ -1,13 +1,18 @@
-//! Retained fleet status publisher stub (TDD pre-implementation scaffold).
+//! Retained fleet status publisher for `moco-hub`.
+//!
+//! Calls each mounted cell's `"status"` byte-dispatch method and publishes the
+//! opaque Styx bytes to `fleet.<node_id>.<cell>` with `retain: true` on connect,
+//! on demand (e.g. post-fetch), and on a periodic interval.
 //!
 //! implements: 092da5999ea52111bfd59c17a541748aa3c2b1988960549f25e35c31b950126b@092da5999ea52111bfd59c17a541748aa3c2b1988960549f25e35c31b950126b
+//! task: 5de81807ed449492944380b7075d8b50c8f146235ae42addfa673bbd66a14189@e50aafdc5d0b23830f8aa82cd8ace0d63dca2656c695d82a5d071015fe5be204
 
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 use hub_protocol::service::ConsumerApiClient;
-use hub_protocol::{HubError, NodeError};
+use hub_protocol::{HubError, HubEvent, NodeError};
 use node::connector::Connector;
 use tokio::sync::mpsc;
 
@@ -87,6 +92,7 @@ pub struct FleetStatusPublisher {
 }
 
 impl FleetStatusPublisher {
+    /// Create a publisher for `node_id`.
     pub fn new(node_id: impl Into<String>) -> Self {
         Self {
             node_id: node_id.into(),
@@ -94,11 +100,14 @@ impl FleetStatusPublisher {
         }
     }
 
+    /// Builder helper adding one cell connector under `cell`.
     pub fn with_cell(mut self, cell: impl Into<String>, connector: Arc<dyn Connector>) -> Self {
         self.register(cell, connector);
         self
     }
 
+    /// Register a cell connector whose `"status"` method will be published to
+    /// `fleet.<node_id>.<cell>`.
     pub fn register(
         &mut self,
         cell: impl Into<String>,
@@ -108,38 +117,107 @@ impl FleetStatusPublisher {
         self
     }
 
+    /// Node identity used in topic names and `HubEvent.publisher`.
     pub fn node_id(&self) -> &str {
         &self.node_id
     }
 
+    /// Registered cell names in registration order.
     pub fn cell_names(&self) -> Vec<&str> {
         self.cells.iter().map(|(name, _)| name.as_str()).collect()
     }
 
+    /// Topic name for `cell` on this node.
     pub fn topic_for(&self, cell: &str) -> String {
         fleet_topic(&self.node_id, cell)
     }
 
+    /// Collect `"status"` bytes from `cell` and publish them retained to the hub.
     pub async fn publish_cell(
         &self,
-        _client: &ConsumerApiClient,
+        client: &ConsumerApiClient,
         cell: &str,
     ) -> Result<u32, PublishError> {
-        Err(PublishError::UnknownCell(cell.to_string()))
+        let connector = self
+            .cells
+            .iter()
+            .find(|(name, _)| name == cell)
+            .map(|(_, c)| Arc::clone(c))
+            .ok_or_else(|| PublishError::UnknownCell(cell.to_string()))?;
+
+        let payload = tokio::task::spawn_blocking(move || connector.call("status", b"{}"))
+            .await
+            .map_err(|e| PublishError::TaskJoin(e.to_string()))?
+            .map_err(PublishError::Cell)?;
+
+        let event =
+            HubEvent::retained(self.topic_for(cell), payload).with_publisher(self.node_id.clone());
+
+        client.publish(event).await.map_err(|err| match err {
+            vox::VoxError::User(hub_err) => PublishError::Hub(*hub_err),
+            other => PublishError::Transport(format!("{other:?}")),
+        })
     }
 
-    pub async fn publish_all(&self, _client: &ConsumerApiClient) -> Vec<PublishOutcome> {
-        Vec::new()
+    /// Collect and publish retained `"status"` snapshots for all registered cells.
+    ///
+    /// Failures on one cell are returned in its [`PublishOutcome`] without
+    /// preventing sibling cells from publishing.
+    pub async fn publish_all(&self, client: &ConsumerApiClient) -> Vec<PublishOutcome> {
+        let mut outcomes = Vec::with_capacity(self.cells.len());
+        for (cell, _) in &self.cells {
+            let topic = self.topic_for(cell);
+            let result = self.publish_cell(client, cell).await;
+            outcomes.push(PublishOutcome {
+                cell: cell.clone(),
+                topic,
+                result,
+            });
+        }
+        outcomes
     }
 
+    /// Publish immediately on connect, then respond to on-demand triggers and
+    /// periodic `interval` ticks until `connection` closes.
     pub async fn run_until_closed(
         &self,
         connection: &vox::ConnectionHandle,
-        _client: &ConsumerApiClient,
-        _interval: Duration,
+        client: &ConsumerApiClient,
+        interval: Duration,
         trigger_rx: &mut StatusTriggerRx,
     ) {
-        let _ = &trigger_rx.rx;
-        connection.closed().await;
+        let _ = self.publish_all(client).await;
+
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate first tick; we just published on connect.
+        ticker.tick().await;
+
+        let mut triggers_open = true;
+        loop {
+            tokio::select! {
+                _ = connection.closed() => return,
+                _ = ticker.tick() => {
+                    let _ = self.publish_all(client).await;
+                }
+                req = recv_trigger(&mut trigger_rx.rx), if triggers_open => {
+                    match req {
+                        Some(Some(cell)) => {
+                            let _ = self.publish_cell(client, &cell).await;
+                        }
+                        Some(None) => {
+                            let _ = self.publish_all(client).await;
+                        }
+                        None => {
+                            triggers_open = false;
+                        }
+                    }
+                }
+            }
+        }
     }
+}
+
+async fn recv_trigger(rx: &mut mpsc::UnboundedReceiver<Option<String>>) -> Option<Option<String>> {
+    rx.recv().await
 }

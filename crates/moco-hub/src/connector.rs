@@ -1,6 +1,12 @@
-//! Connector adapter stubs for `moco-hub` (TDD pre-implementation scaffold).
+//! Thin hub `node::connector::Connector` adapters for byte-dispatch moco cells.
+//!
+//! Every engine `WireError` maps verbatim to `NodeError::Rejected(e.to_string())`
+//! (never `NodeError::UnknownConnector`, which means no connector with that id
+//! exists on the node).
 //!
 //! implements: 092da5999ea52111bfd59c17a541748aa3c2b1988960549f25e35c31b950126b@092da5999ea52111bfd59c17a541748aa3c2b1988960549f25e35c31b950126b
+//! implements: 3aa206d0a5ecd433ea159c78d3176934e98adef12bcca380b42ccf2b1ced591b@3aa206d0a5ecd433ea159c78d3176934e98adef12bcca380b42ccf2b1ced591b
+//! task: 5de81807ed449492944380b7075d8b50c8f146235ae42addfa673bbd66a14189@e50aafdc5d0b23830f8aa82cd8ace0d63dca2656c695d82a5d071015fe5be204
 
 use std::sync::Arc;
 
@@ -23,6 +29,7 @@ pub struct ByteDispatchConnector {
 }
 
 impl ByteDispatchConnector {
+    /// Mount a byte-dispatch closure under `id` and `kind`.
     pub fn new(
         id: impl Into<String>,
         kind: ConnectorKind,
@@ -38,15 +45,14 @@ impl ByteDispatchConnector {
 
 impl Connector for ByteDispatchConnector {
     fn descriptor(&self) -> ConnectorDescriptor {
-        let _ = &self.dispatch;
         ConnectorDescriptor {
             id: self.id.clone(),
             kind: self.kind.clone(),
         }
     }
 
-    fn call(&self, _method: &str, _payload: &[u8]) -> Result<Vec<u8>, NodeError> {
-        Err(NodeError::Rejected("not yet implemented".into()))
+    fn call(&self, method: &str, payload: &[u8]) -> Result<Vec<u8>, NodeError> {
+        (self.dispatch)(method, payload).map_err(NodeError::Rejected)
     }
 }
 
@@ -73,6 +79,7 @@ pub struct RepoConnector {
 }
 
 impl RepoConnector {
+    /// Mount `engine` under `id` with `ConnectorKind::Other("repo")`.
     pub fn new(id: impl Into<String>, engine: Arc<RepoEngine>) -> Self {
         Self {
             id: id.into(),
@@ -82,16 +89,19 @@ impl RepoConnector {
         }
     }
 
+    /// Trigger an immediate retained status publish after every successful `"fetch"` RPC.
     pub fn with_post_fetch_trigger(mut self, trigger: StatusTrigger) -> Self {
         self.post_fetch = Some(trigger);
         self
     }
 
+    /// Override the fleet status cell name triggered after `"fetch"` (defaults to `"repo"`).
     pub fn with_cell_name(mut self, cell_name: impl Into<String>) -> Self {
         self.cell_name = cell_name.into();
         self
     }
 
+    /// Underlying [`RepoEngine`].
     pub fn engine(&self) -> &Arc<RepoEngine> {
         &self.engine
     }
@@ -99,15 +109,21 @@ impl RepoConnector {
 
 impl Connector for RepoConnector {
     fn descriptor(&self) -> ConnectorDescriptor {
-        let _ = (&self.post_fetch, &self.cell_name);
         ConnectorDescriptor {
             id: self.id.clone(),
             kind: ConnectorKind::Other("repo".into()),
         }
     }
 
-    fn call(&self, _method: &str, _payload: &[u8]) -> Result<Vec<u8>, NodeError> {
-        Err(NodeError::Rejected("not yet implemented".into()))
+    fn call(&self, method: &str, payload: &[u8]) -> Result<Vec<u8>, NodeError> {
+        let reply = moco_repo::wire::dispatch(&self.engine, method, payload)
+            .map_err(|e| NodeError::Rejected(e.to_string()))?;
+        if method == "fetch"
+            && let Some(trigger) = &self.post_fetch
+        {
+            trigger.trigger_cell(&self.cell_name);
+        }
+        Ok(reply)
     }
 }
 
@@ -118,6 +134,7 @@ pub struct NixConnector {
 }
 
 impl NixConnector {
+    /// Mount `engine` under `id` with `ConnectorKind::Other("nix")`.
     pub fn new(id: impl Into<String>, engine: Arc<NixEngine>) -> Self {
         Self {
             id: id.into(),
@@ -125,6 +142,7 @@ impl NixConnector {
         }
     }
 
+    /// Underlying [`NixEngine`].
     pub fn engine(&self) -> &Arc<NixEngine> {
         &self.engine
     }
@@ -138,8 +156,9 @@ impl Connector for NixConnector {
         }
     }
 
-    fn call(&self, _method: &str, _payload: &[u8]) -> Result<Vec<u8>, NodeError> {
-        Err(NodeError::Rejected("not yet implemented".into()))
+    fn call(&self, method: &str, payload: &[u8]) -> Result<Vec<u8>, NodeError> {
+        moco_nix::wire::dispatch(&self.engine, method, payload)
+            .map_err(|e| NodeError::Rejected(e.to_string()))
     }
 }
 
@@ -150,6 +169,7 @@ pub struct IncusConnector {
 }
 
 impl IncusConnector {
+    /// Mount `engine` under `id` with `ConnectorKind::Other("incus")`.
     pub fn new(id: impl Into<String>, engine: Arc<IncusEngine>) -> Self {
         Self {
             id: id.into(),
@@ -157,6 +177,7 @@ impl IncusConnector {
         }
     }
 
+    /// Underlying [`IncusEngine`].
     pub fn engine(&self) -> &Arc<IncusEngine> {
         &self.engine
     }
@@ -170,8 +191,9 @@ impl Connector for IncusConnector {
         }
     }
 
-    fn call(&self, _method: &str, _payload: &[u8]) -> Result<Vec<u8>, NodeError> {
-        Err(NodeError::Rejected("not yet implemented".into()))
+    fn call(&self, method: &str, payload: &[u8]) -> Result<Vec<u8>, NodeError> {
+        moco_incus::wire::dispatch(&self.engine, method, payload)
+            .map_err(|e| NodeError::Rejected(e.to_string()))
     }
 }
 
@@ -182,6 +204,7 @@ pub struct JobConnector {
 }
 
 impl JobConnector {
+    /// Mount `registry` under `id` with `ConnectorKind::ProcessManager`.
     pub fn new(id: impl Into<String>, registry: Arc<JobRegistry>) -> Self {
         Self {
             id: id.into(),
@@ -189,6 +212,7 @@ impl JobConnector {
         }
     }
 
+    /// Underlying [`JobRegistry`].
     pub fn registry(&self) -> &Arc<JobRegistry> {
         &self.registry
     }
@@ -202,7 +226,8 @@ impl Connector for JobConnector {
         }
     }
 
-    fn call(&self, _method: &str, _payload: &[u8]) -> Result<Vec<u8>, NodeError> {
-        Err(NodeError::Rejected("not yet implemented".into()))
+    fn call(&self, method: &str, payload: &[u8]) -> Result<Vec<u8>, NodeError> {
+        moco_job::wire::dispatch(&self.registry, method, payload)
+            .map_err(|e| NodeError::Rejected(e.to_string()))
     }
 }

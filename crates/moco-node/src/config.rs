@@ -1,6 +1,7 @@
-//! Configuration loading stub for `moco-node` (TDD pre-implementation scaffold).
+//! Styx configuration file and environment loading for `moco-node`.
 //!
 //! implements: 62ea666d62ca2690ff868af250f3e1c11779c075bf7f285a7023226f138cdb76@62ea666d62ca2690ff868af250f3e1c11779c075bf7f285a7023226f138cdb76
+//! task: 5de81807ed449492944380b7075d8b50c8f146235ae42addfa673bbd66a14189@e50aafdc5d0b23830f8aa82cd8ace0d63dca2656c695d82a5d071015fe5be204
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -8,9 +9,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use facet::Facet;
+use hub_protocol::LinkLabel;
 use moco_incus::IncusConfig;
-use moco_nix::NixConfig;
+use moco_nix::{NixConfig, Platform};
 use moco_repo::RepoConfig;
+use node::HubEndpoint;
 
 /// Default interval between periodic retained status snapshots.
 pub const DEFAULT_STATUS_INTERVAL_SECS: u64 = 30;
@@ -158,11 +161,167 @@ impl fmt::Display for ConfigError {
     }
 }
 
-impl std::error::Error for ConfigError {}
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ConfigError::FileRead { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
 
 impl DaemonConfig {
     /// Load configuration from `MOCO_NODE_CONFIG` (if set) and environment variables.
-    pub fn load_with_env(_env: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
-        Err(ConfigError::MissingHub)
+    pub fn load_with_env(env: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let nonempty = |key: &str| env(key).filter(|v| !v.trim().is_empty());
+
+        let file = match nonempty("MOCO_NODE_CONFIG") {
+            Some(path) => {
+                let raw =
+                    std::fs::read_to_string(&path).map_err(|source| ConfigError::FileRead {
+                        path: path.clone(),
+                        source,
+                    })?;
+                facet_styx::from_str::<FileConfig>(&raw).map_err(|err| ConfigError::FileParse {
+                    path,
+                    detail: err.to_string(),
+                })?
+            }
+            None => FileConfig::default(),
+        };
+
+        let node_id = nonempty("NODE_ID")
+            .or(file.node_id)
+            .unwrap_or_else(hostname_fallback);
+        if node_id.trim().is_empty() {
+            return Err(ConfigError::InvalidValue {
+                field: "node_id".into(),
+                detail: "must be non-empty".into(),
+            });
+        }
+
+        let link = nonempty("NODE_LINK")
+            .or(file.link)
+            .unwrap_or_else(|| LinkLabel::STABLE.to_string());
+
+        let hub_addr = nonempty("HUB_ADDR")
+            .or(file.hub_addr)
+            .ok_or(ConfigError::MissingHub)?;
+        HubEndpoint(hub_addr.clone())
+            .dial_target()
+            .map_err(|err| ConfigError::InvalidValue {
+                field: "hub_addr".into(),
+                detail: err.to_string(),
+            })?;
+
+        let auth_token = nonempty("HUB_AUTH_TOKEN").or(file.auth_token);
+        let private_key_file = nonempty("HUB_PRIVATE_KEY_FILE")
+            .or(file.private_key_file)
+            .map(PathBuf::from);
+
+        let status_interval_secs = match nonempty("MOCO_STATUS_INTERVAL_SECS") {
+            Some(raw) => {
+                let secs = raw.parse::<u64>().map_err(|err| ConfigError::InvalidEnv {
+                    var: "MOCO_STATUS_INTERVAL_SECS".into(),
+                    detail: format!("expected positive integer seconds, got `{raw}`: {err}"),
+                })?;
+                if secs == 0 {
+                    return Err(ConfigError::InvalidEnv {
+                        var: "MOCO_STATUS_INTERVAL_SECS".into(),
+                        detail: "must be >= 1 second".into(),
+                    });
+                }
+                secs
+            }
+            None => match file.status_interval_secs {
+                Some(0) => {
+                    return Err(ConfigError::InvalidValue {
+                        field: "status_interval_secs".into(),
+                        detail: "must be >= 1 second".into(),
+                    });
+                }
+                Some(secs) => secs,
+                None => DEFAULT_STATUS_INTERVAL_SECS,
+            },
+        };
+
+        let repos = file
+            .repos
+            .into_iter()
+            .map(|r| RepoConfig {
+                name: r.name,
+                path: r.path,
+                branch: r.branch,
+                auto_sync: r.auto_sync,
+            })
+            .collect();
+
+        let nix = match file.nix {
+            None => Some(NixConfig::detect()),
+            Some(n) if !n.enabled => None,
+            Some(n) => {
+                let mut resolved = NixConfig::detect();
+                if let Some(ref plat) = n.platform {
+                    resolved.platform = parse_platform(plat)?;
+                }
+                if let Some(cs) = n.current_system {
+                    resolved.current_system = Some(PathBuf::from(cs));
+                }
+                if let Some(spd) = n.system_profiles_dir {
+                    resolved.system_profiles_dir = Some(PathBuf::from(spd));
+                }
+                if let Some(hm) = n.home_manager_profile {
+                    resolved.home_manager_profile = Some(PathBuf::from(hm));
+                }
+                resolved.auto_update = n.auto_update;
+                Some(resolved)
+            }
+        };
+
+        let incus = match file.incus {
+            Some(i) if i.enabled => Some(IncusConfig {
+                self_node_ids: i.self_node_ids,
+                incus_bin: i.incus_bin.map(PathBuf::from),
+            }),
+            _ => None,
+        };
+
+        let job = file.job.filter(|j| j.enabled);
+
+        Ok(Self {
+            node_id,
+            link,
+            hub_addr,
+            auth_token,
+            private_key_file,
+            status_interval: Duration::from_secs(status_interval_secs),
+            repos,
+            nix,
+            incus,
+            job,
+        })
     }
+}
+
+fn parse_platform(raw: &str) -> Result<Platform, ConfigError> {
+    match raw.to_ascii_lowercase().as_str() {
+        "nixos" => Ok(Platform::NixOS),
+        "darwin" => Ok(Platform::Darwin),
+        "standalone_hm" | "standalone-hm" | "standalonehm" => Ok(Platform::StandaloneHM),
+        other => Err(ConfigError::InvalidValue {
+            field: "nix.platform".into(),
+            detail: format!(
+                "unsupported platform `{other}` (expected `nixos`, `darwin`, or `standalone_hm`)"
+            ),
+        }),
+    }
+}
+
+fn hostname_fallback() -> String {
+    std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "moco-node".to_string())
 }
