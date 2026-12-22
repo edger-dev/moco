@@ -1,0 +1,58 @@
+//! Schema types for `moco-incus`.
+//!
+//! implements: fed7285e600f2b1f2dc5d3eecc5aed94c2c30271fa59ca0b34232b9081720eaa@fed7285e600f2b1f2dc5d3eecc5aed94c2c30271fa59ca0b34232b9081720eaa
+
+use facet::Facet;
+
+/// Lifecycle state reported by Incus.
+#[derive(Facet, Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ContainerState {
+    Running,
+    Stopped,
+    Frozen,
+    Other,
+}
+
+/// Workload kind inferred from container image/config metadata.
+#[derive(Facet, Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ContainerKind {
+    NixOS,
+    OCI,
+    Other,
+}
+
+/// One container snapshot summary.
+#[derive(Facet, Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotInfo {
+    pub name: String,
+    #[facet(default)]
+    pub created_at: Option<String>,
+}
+
+/// Optional NixOS generation metadata attached to a container.
+#[derive(Facet, Debug, Clone, PartialEq, Eq)]
+pub struct ContainerGenInfo {
+    pub generation: u64,
+    pub label: String,
+    pub store_path: String,
+    #[facet(default)]
+    pub activated_at: Option<u64>,
+    #[facet(default)]
+    pub rev: Option<String>,
+}
+
+/// Read-only status snapshot for one Incus container.
+#[derive(Facet, Debug, Clone, PartialEq, Eq)]
+pub struct ContainerStatus {
+    pub name: String,
+    pub state: ContainerState,
+    pub ips: Vec<String>,
+    pub kind: ContainerKind,
+    #[facet(default)]
+    pub self_node_id: Option<String>,
+    #[facet(default)]
+    pub nixos_gen: Option<ContainerGenInfo>,
+    pub snapshots: Vec<SnapshotInfo>,
+}

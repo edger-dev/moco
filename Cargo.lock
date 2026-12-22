@@ -1093,6 +1093,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "moco-incus"
+version = "0.1.0-dev"
+dependencies = [
+ "facet",
+ "facet-styx",
+ "moco-core",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "moco-internals"
 version = "0.1.0-dev"
 dependencies = [
@@ -1120,6 +1131,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "moco-nix"
+version = "0.1.0-dev"
+dependencies = [
+ "facet",
+ "facet-styx",
+ "moco-core",
+ "tempfile",
+]
+
+[[package]]
 name = "moco-place"
 version = "0.1.0-dev"
 dependencies = [
@@ -1138,6 +1159,16 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "moco-repo"
+version = "0.1.0-dev"
+dependencies = [
+ "facet",
+ "facet-styx",
+ "moco-core",
+ "tempfile",
 ]
 
 [[package]]
