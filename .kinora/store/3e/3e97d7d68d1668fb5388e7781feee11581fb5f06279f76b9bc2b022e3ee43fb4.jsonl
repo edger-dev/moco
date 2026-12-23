@@ -1,0 +1,3 @@
+{"@schema":"kinora-commit-archive-v1"}
+{"event_kind":"assign","kind":"kin::assign","id":"47bb6cfaad791a407e8338324d0b3dc2cb9aff30d17e770ced0f08865bb67631","hash":"47bb6cfaad791a407e8338324d0b3dc2cb9aff30d17e770ced0f08865bb67631","parents":[],"ts":"2026-12-23T15:38:04.467683714Z","author":"YJ Park","provenance":"rfc-0008-slice-4","metadata":{"kin::target_root":"specs"}}
+{"event_kind":"store","kind":"markdown","id":"47bb6cfaad791a407e8338324d0b3dc2cb9aff30d17e770ced0f08865bb67631","hash":"47bb6cfaad791a407e8338324d0b3dc2cb9aff30d17e770ced0f08865bb67631","parents":[],"ts":"2026-12-23T15:38:04.467683714Z","author":"YJ Park","provenance":"rfc-0008-slice-4","metadata":{"name":"moco-nix-rollback-tier2"}}
