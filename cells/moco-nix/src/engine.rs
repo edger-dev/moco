@@ -1,32 +1,57 @@
-//! Pure-Rust Nix profile symlink inspection and Tier 1 guarded update engine for `moco-nix`.
+//! Pure-Rust Nix profile symlink inspection, Tier 1 guarded updates, and Tier 2
+//! dead-man's-switch rollback engine for `moco-nix`.
 //!
 //! implements: 5da5011c4a641588948428b8324df01b955067a49634ee470748222aeb911422@5da5011c4a641588948428b8324df01b955067a49634ee470748222aeb911422
 //! implements: d3b7c5cd439c7e4144a4bd150dbb56fd24993bcbbbd83a7f3ab7fdf4075bb6dc@d3b7c5cd439c7e4144a4bd150dbb56fd24993bcbbbd83a7f3ab7fdf4075bb6dc
+//! implements: 47bb6cfaad791a407e8338324d0b3dc2cb9aff30d17e770ced0f08865bb67631@47bb6cfaad791a407e8338324d0b3dc2cb9aff30d17e770ced0f08865bb67631
 //! task: 5de81807ed449492944380b7075d8b50c8f146235ae42addfa673bbd66a14189@83d377332b86047ccc561ec9828ed228e8f8904bcb040872f7c43e07a517e461
 //! task: b74b56cd5f3847cbdcd74117416e646289c8701a637d55dddd1cc69a89580fb8@fd7e05fe03c56534dc8eb03f566a78bfea766083fbc709d2f3b2c7df978fb1b6
+//! task: 200c52fd3dfb2652b283566ca7f8710d295b325463314f42fc1fcc2500219ed5@5fcfeafd74b68dfda6b0fe9029f90f6a4372f5e8e1249dbb2519a6d5fd4030b4
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use moco_job::{JobId, JobRegistry, JobRequest};
+use moco_job::{JobId, JobRegistry, JobRequest, JobStatus};
 
 use crate::config::{NixCommands, NixConfig};
 use crate::error::NixError;
-use crate::schema::{GenInfo, NixStatus, UpdateReply, UpdateRequest, UpdateScope};
+use crate::schema::{
+    GenInfo, NixStatus, PendingRollbackInfo, UpdateReply, UpdateRequest, UpdateScope,
+};
 
 const MAX_SYMLINK_DEPTH: usize = 16;
+static ROLLBACK_UNIT_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Nix profile symlink inspection and Tier 1 guarded update engine.
+#[derive(Debug, Clone)]
+struct PendingRollback {
+    job_id: JobId,
+    token: String,
+    timer_unit: String,
+    previous_system: String,
+    timeout_secs: u64,
+    deadline_unix_secs: Option<u64>,
+    require_external_confirm: bool,
+    auto_confirm_taken: bool,
+    confirming: bool,
+    cancel_rollback_cmd: Vec<String>,
+    boot_cmd: Vec<String>,
+}
+
+/// Nix profile symlink inspection, Tier 1 guarded updates, and Tier 2
+/// dead-man's-switch rollback engine.
 #[derive(Clone)]
 pub struct NixEngine {
     config: NixConfig,
     auto_update: Arc<AtomicBool>,
     jobs: Option<Arc<JobRegistry>>,
     active_job: Arc<Mutex<Option<JobId>>>,
+    pending_rollback: Arc<Mutex<Option<PendingRollback>>>,
 }
 
 impl std::fmt::Debug for NixEngine {
@@ -48,6 +73,7 @@ impl NixEngine {
             auto_update: Arc::new(AtomicBool::new(initial_auto_update)),
             jobs: None,
             active_job: Arc::new(Mutex::new(None)),
+            pending_rollback: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -83,6 +109,27 @@ impl NixEngine {
         }
     }
 
+    fn current_pending_rollback_info(&self) -> Option<PendingRollbackInfo> {
+        let now = now_unix_secs();
+        let mut slot = self
+            .pending_rollback
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reconcile_pending_locked(&mut slot, self.jobs.as_ref(), now);
+        let p = slot.as_ref()?;
+        let deadline = p.deadline_unix_secs?;
+        if now > deadline {
+            *slot = None;
+            return None;
+        }
+        Some(PendingRollbackInfo {
+            timer_unit: p.timer_unit.clone(),
+            deadline_unix_secs: deadline,
+            require_external_confirm: p.require_external_confirm,
+            previous_system: p.previous_system.clone(),
+        })
+    }
+
     /// Inspect active system and Home Manager generations directly from profile
     /// symlinks and symlink mtimes without invoking external Nix CLIs.
     pub fn status(&self) -> NixStatus {
@@ -102,20 +149,115 @@ impl NixEngine {
             home_manager,
             auto_update: self.auto_update.load(Ordering::SeqCst),
             active_job_id: self.current_active_job_id(),
-            pending_rollback: None,
+            pending_rollback: self.current_pending_rollback_info(),
         }
     }
 
-    /// In-process helper returning the auto-confirm token when a Tier 2 update
-    /// succeeded on a normal (`!require_external_confirm`) node. Never exposed on the wire.
+    /// In-process helper returning the auto-confirm token once a Tier 2 update
+    /// has succeeded on a normal (`!require_external_confirm`) node.
+    ///
+    /// Never exposed on the wire and always returns `None` when
+    /// `require_external_confirm` is true.
     pub fn take_auto_confirm_token(&self) -> Option<String> {
-        None
+        let now = now_unix_secs();
+        let mut slot = self
+            .pending_rollback
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reconcile_pending_locked(&mut slot, self.jobs.as_ref(), now);
+        let p = slot.as_mut()?;
+        let deadline = p.deadline_unix_secs?;
+        if now > deadline {
+            *slot = None;
+            return None;
+        }
+        if p.require_external_confirm || p.auto_confirm_taken || p.confirming {
+            return None;
+        }
+        p.auto_confirm_taken = true;
+        Some(p.token.clone())
     }
 
     /// Confirm a pending Tier 2 rollback update by validating `token`, cancelling
-    /// the rollback timer, and running `boot`.
-    pub fn confirm(&self, _token: &str) -> Result<NixStatus, NixError> {
-        Err(NixError::NoPendingRollback)
+    /// the rollback timer, and running `boot` to finalize the bootloader.
+    pub fn confirm(&self, token: &str) -> Result<NixStatus, NixError> {
+        let now = now_unix_secs();
+        let (timer_unit, previous_system, cancel_cmd, boot_cmd) = {
+            let mut slot = self
+                .pending_rollback
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            reconcile_pending_locked(&mut slot, self.jobs.as_ref(), now);
+            let Some(p) = slot.as_mut() else {
+                return Err(NixError::NoPendingRollback);
+            };
+            let Some(deadline) = p.deadline_unix_secs else {
+                return Err(NixError::UpdateInProgress {
+                    active_job_id: p.job_id.0.clone(),
+                });
+            };
+            if now > deadline {
+                let unit = p.timer_unit.clone();
+                *slot = None;
+                return Err(NixError::ConfirmExpired { timer_unit: unit });
+            }
+            if p.confirming {
+                return Err(NixError::UpdateInProgress {
+                    active_job_id: p.job_id.0.clone(),
+                });
+            }
+            if !constant_time_eq(p.token.as_bytes(), token.as_bytes()) {
+                return Err(NixError::InvalidConfirmToken);
+            }
+            p.confirming = true;
+            (
+                p.timer_unit.clone(),
+                p.previous_system.clone(),
+                p.cancel_rollback_cmd.clone(),
+                p.boot_cmd.clone(),
+            )
+        };
+
+        let mut env = self.config.proxy_env.clone();
+        env.insert("MOCO_NIX_TIMER_UNIT".to_string(), timer_unit.clone());
+        env.insert(
+            "MOCO_NIX_PREVIOUS_SYSTEM".to_string(),
+            previous_system.clone(),
+        );
+
+        let cancel_res = run_confirm_step("cancel_rollback", &cancel_cmd, &env);
+        if let Err(err) = cancel_res {
+            let mut slot = self
+                .pending_rollback
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(p) = slot.as_mut() {
+                p.confirming = false;
+            }
+            return Err(err);
+        }
+
+        let boot_res = run_confirm_step("boot", &boot_cmd, &env);
+        if let Err(err) = boot_res {
+            let mut slot = self
+                .pending_rollback
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(p) = slot.as_mut() {
+                p.confirming = false;
+            }
+            return Err(err);
+        }
+
+        {
+            let mut slot = self
+                .pending_rollback
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *slot = None;
+        }
+
+        Ok(self.status())
     }
 
     /// Toggle runtime `auto_update` and return refreshed [`NixStatus`].
@@ -124,14 +266,27 @@ impl NixEngine {
         self.status()
     }
 
-    /// Run a guarded Tier 1 build-before-switch Nix update via `moco-job`.
+    /// Run a guarded Tier 1 build-before-switch or Tier 2 dead-man's-switch
+    /// Nix update via `moco-job`.
     ///
     /// Enforces single-flight, validates clean flake repo + matching `target_sha`
-    /// when `flake_repo` is configured, ALWAYS runs `build` before `switch`, and
+    /// when `flake_repo` is configured, ALWAYS runs `build` before activation, and
     /// leaves the live system untouched if `dry_build_only` is true or any build
     /// fails.
     pub fn update(&self, req: UpdateRequest) -> Result<UpdateReply, NixError> {
         let jobs = self.jobs.as_ref().ok_or(NixError::JobsUnavailable)?;
+
+        let tier2_timeout = if !req.dry_build_only
+            && matches!(req.scope, UpdateScope::System | UpdateScope::Both)
+        {
+            req.rollback_timeout_secs
+                .or(self.config.default_rollback_timeout_secs)
+        } else {
+            None
+        };
+        if let Some(0) = tier2_timeout {
+            return Err(NixError::RollbackTimeoutInvalid { timeout_secs: 0 });
+        }
 
         let mut slot = self
             .active_job
@@ -150,9 +305,126 @@ impl NixEngine {
             }
         }
 
+        let mut pending_slot = self
+            .pending_rollback
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = now_unix_secs();
+        reconcile_pending_locked(&mut pending_slot, Some(jobs), now);
+        if let Some(existing) = pending_slot.as_ref() {
+            if existing.deadline_unix_secs.is_some_and(|d| now > d) {
+                *pending_slot = None;
+            } else {
+                return Err(NixError::RollbackPending {
+                    timer_unit: existing.timer_unit.clone(),
+                });
+            }
+        }
+
         let cmds = self.config.commands.clone().unwrap_or_else(|| {
             NixCommands::defaults_for(self.config.platform, self.config.flake_repo.as_deref())
         });
+
+        if let Some(timeout_secs) = tier2_timeout {
+            let plan = select_tier2_commands(self.config.platform, &cmds, req.scope)?;
+            let previous_system = resolve_system(
+                self.config.current_system.as_deref(),
+                self.config.system_profiles_dir.as_deref(),
+            )
+            .map(|info| info.store_path)
+            .ok_or_else(|| NixError::MissingPreviousSystem {
+                path: self
+                    .config
+                    .current_system
+                    .as_deref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "/run/current-system".to_string()),
+            })?;
+
+            if let Some(ref flake_repo) = self.config.flake_repo {
+                verify_flake_repo(
+                    flake_repo,
+                    req.target_sha.as_deref(),
+                    &self.config.proxy_env,
+                )?;
+            }
+
+            let timer_unit = generate_timer_unit();
+            let token = generate_confirm_token();
+            let timeout_str = timeout_secs.to_string();
+
+            let arm_cmd = substitute_rollback_placeholders(
+                &plan.arm_rollback_cmd,
+                &timer_unit,
+                &timeout_str,
+                &previous_system,
+            );
+            let cancel_cmd = substitute_rollback_placeholders(
+                &plan.cancel_rollback_cmd,
+                &timer_unit,
+                &timeout_str,
+                &previous_system,
+            );
+
+            let script = render_tier2_script(
+                &plan.build,
+                &arm_cmd,
+                &plan.test_cmd,
+                &cancel_cmd,
+                &plan.post_test_cmds,
+                &timer_unit,
+                timeout_secs,
+            );
+            let argv = vec![
+                "/bin/sh".to_string(),
+                "-eu".to_string(),
+                "-c".to_string(),
+                script,
+            ];
+
+            let mut env: Vec<(String, String)> = self
+                .config
+                .proxy_env
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            env.push(("MOCO_NIX_SCOPE".to_string(), format!("{:?}", req.scope)));
+            env.push(("MOCO_NIX_TIMER_UNIT".to_string(), timer_unit.clone()));
+            env.push(("MOCO_NIX_ROLLBACK_TIMEOUT_SECS".to_string(), timeout_str));
+            env.push((
+                "MOCO_NIX_PREVIOUS_SYSTEM".to_string(),
+                previous_system.clone(),
+            ));
+            if let Some(ref sha) = req.target_sha {
+                env.push(("MOCO_NIX_TARGET_SHA".to_string(), sha.clone()));
+            }
+
+            let cwd = resolve_job_cwd(jobs, self.config.flake_repo.as_deref());
+            let job_req = JobRequest::new(argv, cwd).with_env(env);
+            let job_id = jobs
+                .start_vouched(job_req)
+                .map_err(|e| NixError::Job(e.to_string()))?;
+
+            *slot = Some(job_id.clone());
+            *pending_slot = Some(PendingRollback {
+                job_id: job_id.clone(),
+                token: token.clone(),
+                timer_unit,
+                previous_system,
+                timeout_secs,
+                deadline_unix_secs: None,
+                require_external_confirm: self.config.require_external_confirm,
+                auto_confirm_taken: false,
+                confirming: false,
+                cancel_rollback_cmd: cancel_cmd,
+                boot_cmd: plan.boot_cmd,
+            });
+            return Ok(UpdateReply {
+                job_id: job_id.0,
+                confirm_token: Some(token),
+            });
+        }
+
         let plan =
             select_scope_commands(self.config.platform, &cmds, req.scope, req.dry_build_only)?;
 
@@ -200,6 +472,224 @@ impl NixEngine {
 struct ScopePlan {
     build: Vec<Vec<String>>,
     switch: Vec<Vec<String>>,
+}
+
+struct Tier2Plan {
+    build: Vec<Vec<String>>,
+    test_cmd: Vec<String>,
+    boot_cmd: Vec<String>,
+    arm_rollback_cmd: Vec<String>,
+    cancel_rollback_cmd: Vec<String>,
+    post_test_cmds: Vec<Vec<String>>,
+}
+
+fn reconcile_pending_locked(
+    slot: &mut Option<PendingRollback>,
+    jobs: Option<&Arc<JobRegistry>>,
+    now: u64,
+) {
+    let Some(p) = slot.as_mut() else {
+        return;
+    };
+    if p.deadline_unix_secs.is_some() {
+        return;
+    }
+    let Some(jobs) = jobs else {
+        *slot = None;
+        return;
+    };
+    match jobs.tail(&p.job_id, u64::MAX) {
+        Ok(tail) if !tail.status.is_terminal() => {}
+        Ok(tail) if tail.status == JobStatus::Done { code: 0 } => {
+            p.deadline_unix_secs = Some(now.saturating_add(p.timeout_secs));
+        }
+        _ => {
+            *slot = None;
+        }
+    }
+}
+
+fn select_tier2_commands(
+    platform: crate::schema::Platform,
+    cmds: &NixCommands,
+    scope: UpdateScope,
+) -> Result<Tier2Plan, NixError> {
+    if cmds.system_build.is_empty()
+        || cmds.test_cmd.is_empty()
+        || cmds.boot_cmd.is_empty()
+        || cmds.arm_rollback_cmd.is_empty()
+        || cmds.cancel_rollback_cmd.is_empty()
+    {
+        return Err(NixError::UnsupportedScope { platform, scope });
+    }
+
+    let mut build = vec![cmds.system_build.clone()];
+    let mut post_test_cmds = Vec::new();
+    if scope == UpdateScope::Both {
+        if cmds.home_manager_build.is_empty() || cmds.home_manager_switch.is_empty() {
+            return Err(NixError::UnsupportedScope { platform, scope });
+        }
+        build.push(cmds.home_manager_build.clone());
+        post_test_cmds.push(cmds.home_manager_switch.clone());
+    }
+
+    Ok(Tier2Plan {
+        build,
+        test_cmd: cmds.test_cmd.clone(),
+        boot_cmd: cmds.boot_cmd.clone(),
+        arm_rollback_cmd: cmds.arm_rollback_cmd.clone(),
+        cancel_rollback_cmd: cmds.cancel_rollback_cmd.clone(),
+        post_test_cmds,
+    })
+}
+
+fn substitute_rollback_placeholders(
+    template: &[String],
+    timer_unit: &str,
+    timeout_secs: &str,
+    previous_system: &str,
+) -> Vec<String> {
+    template
+        .iter()
+        .map(|arg| {
+            arg.replace("{timer_unit}", timer_unit)
+                .replace("{timeout_secs}", timeout_secs)
+                .replace("{previous_system}", previous_system)
+        })
+        .collect()
+}
+
+fn render_tier2_script(
+    build_cmds: &[Vec<String>],
+    arm_cmd: &[String],
+    test_cmd: &[String],
+    cancel_cmd: &[String],
+    post_test_cmds: &[Vec<String>],
+    timer_unit: &str,
+    timeout_secs: u64,
+) -> String {
+    let mut lines = Vec::new();
+    lines.push("set -eu".to_string());
+    for cmd in build_cmds {
+        lines.push(format!(
+            "echo {}",
+            shell_quote(&format!("==> moco-nix: build: {}", cmd.join(" ")))
+        ));
+        lines.push(shell_join(cmd));
+    }
+    lines.push(format!(
+        "echo {}",
+        shell_quote(&format!(
+            "==> moco-nix: arm rollback timer `{timer_unit}` ({timeout_secs}s)"
+        ))
+    ));
+    lines.push(shell_join(arm_cmd));
+    lines.push(format!(
+        "echo {}",
+        shell_quote(&format!("==> moco-nix: test: {}", test_cmd.join(" ")))
+    ));
+    lines.push(format!("if ! {}; then", shell_join(test_cmd)));
+    lines.push(format!(
+        "  echo {}",
+        shell_quote("==> moco-nix: test activation failed; cancelling rollback timer")
+    ));
+    lines.push(format!("  {} || true", shell_join(cancel_cmd)));
+    lines.push("  exit 1".to_string());
+    lines.push("fi".to_string());
+    for cmd in post_test_cmds {
+        lines.push(format!(
+            "echo {}",
+            shell_quote(&format!("==> moco-nix: post-test: {}", cmd.join(" ")))
+        ));
+        lines.push(shell_join(cmd));
+    }
+    lines.join("\n")
+}
+
+fn run_confirm_step(
+    step: &'static str,
+    cmd: &[String],
+    env: &BTreeMap<String, String>,
+) -> Result<(), NixError> {
+    let Some((program, args)) = cmd.split_first() else {
+        return Err(NixError::ConfirmCommandFailed {
+            step,
+            detail: "empty command".to_string(),
+        });
+    };
+    let output = Command::new(program)
+        .args(args)
+        .envs(env)
+        .output()
+        .map_err(|e| NixError::ConfirmCommandFailed {
+            step,
+            detail: format!("failed to spawn `{program}`: {e}"),
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("exited with status {}", output.status)
+        };
+        return Err(NixError::ConfirmCommandFailed { step, detail });
+    }
+    Ok(())
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn generate_timer_unit() -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = ROLLBACK_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("moco-nix-rollback-{millis}-{seq}")
+}
+
+fn generate_confirm_token() -> String {
+    let mut bytes = [0u8; 16];
+    let filled = fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if !filled {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = ROLLBACK_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = u64::from(std::process::id());
+        let hi = (nanos as u64) ^ pid.rotate_left(17);
+        let lo = ((nanos >> 64) as u64) ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        bytes[..8].copy_from_slice(&hi.to_le_bytes());
+        bytes[8..].copy_from_slice(&lo.to_le_bytes());
+    }
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn select_scope_commands(

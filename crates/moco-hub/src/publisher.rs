@@ -5,7 +5,9 @@
 //! on demand (e.g. post-fetch), and on a periodic interval.
 //!
 //! implements: 092da5999ea52111bfd59c17a541748aa3c2b1988960549f25e35c31b950126b@092da5999ea52111bfd59c17a541748aa3c2b1988960549f25e35c31b950126b
+//! implements: 47bb6cfaad791a407e8338324d0b3dc2cb9aff30d17e770ced0f08865bb67631@47bb6cfaad791a407e8338324d0b3dc2cb9aff30d17e770ced0f08865bb67631
 //! task: 5de81807ed449492944380b7075d8b50c8f146235ae42addfa673bbd66a14189@e50aafdc5d0b23830f8aa82cd8ace0d63dca2656c695d82a5d071015fe5be204
+//! task: 200c52fd3dfb2652b283566ca7f8710d295b325463314f42fc1fcc2500219ed5@5fcfeafd74b68dfda6b0fe9029f90f6a4372f5e8e1249dbb2519a6d5fd4030b4
 
 use std::fmt;
 use std::sync::Arc;
@@ -14,7 +16,7 @@ use std::time::Duration;
 use hub_protocol::service::ConsumerApiClient;
 use hub_protocol::{HubError, HubEvent, NodeError};
 use node::connector::Connector;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// Canonical fleet status topic for one `(node_id, cell)` pair.
 pub fn fleet_topic(node_id: &str, cell: &str) -> String {
@@ -34,21 +36,47 @@ fn log_outcomes(node_id: &str, outcomes: &[PublishOutcome]) {
     }
 }
 
+struct TriggerRequest {
+    cell: Option<String>,
+    ack: Option<oneshot::Sender<Result<u32, String>>>,
+}
+
 /// Cloneable trigger handle used to request an immediate status publish (e.g. post-fetch).
 #[derive(Clone, Debug)]
 pub struct StatusTrigger {
-    tx: mpsc::UnboundedSender<Option<String>>,
+    tx: mpsc::UnboundedSender<TriggerRequest>,
 }
 
 impl StatusTrigger {
     /// Request an immediate publish of all registered fleet cells.
     pub fn trigger_all(&self) {
-        let _ = self.tx.send(None);
+        let _ = self.tx.send(TriggerRequest {
+            cell: None,
+            ack: None,
+        });
     }
 
     /// Request an immediate publish of one named cell (e.g. `"repo"`).
     pub fn trigger_cell(&self, cell: impl Into<String>) {
-        let _ = self.tx.send(Some(cell.into()));
+        let _ = self.tx.send(TriggerRequest {
+            cell: Some(cell.into()),
+            ack: None,
+        });
+    }
+
+    /// Request an immediate retained publish of `cell` and wait for the hub's
+    /// publish acknowledgement — proving live end-to-end hub connectivity.
+    pub async fn publish_cell_verified(&self, cell: impl Into<String>) -> Result<u32, String> {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        self.tx
+            .send(TriggerRequest {
+                cell: Some(cell.into()),
+                ack: Some(ack_tx),
+            })
+            .map_err(|_| "status publisher channel is closed".to_string())?;
+        ack_rx
+            .await
+            .map_err(|_| "status publisher exited before acknowledging publish".to_string())?
     }
 
     /// Returns `true` when the paired [`StatusTriggerRx`] has been dropped.
@@ -64,7 +92,7 @@ impl StatusTrigger {
 
 /// Receiving half of a [`StatusTrigger`] channel.
 pub struct StatusTriggerRx {
-    rx: mpsc::UnboundedReceiver<Option<String>>,
+    rx: mpsc::UnboundedReceiver<TriggerRequest>,
 }
 
 /// Create a paired trigger handle and receiver for on-demand publishes.
@@ -228,18 +256,25 @@ impl FleetStatusPublisher {
                 }
                 req = recv_trigger(&mut trigger_rx.rx), if triggers_open => {
                     match req {
-                        Some(Some(cell)) => {
-                            if let Err(err) = self.publish_cell(client, &cell).await {
+                        Some(TriggerRequest { cell: Some(cell), ack }) => {
+                            let res = self.publish_cell(client, &cell).await;
+                            if let Err(ref err) = res {
                                 eprintln!(
                                     "moco-hub: publish failed for {} cell `{cell}` topic `{}`: {err}",
                                     self.node_id,
                                     self.topic_for(&cell)
                                 );
                             }
+                            if let Some(ack) = ack {
+                                let _ = ack.send(res.map_err(|e| e.to_string()));
+                            }
                         }
-                        Some(None) => {
+                        Some(TriggerRequest { cell: None, ack }) => {
                             let outcomes = self.publish_all(client).await;
                             log_outcomes(&self.node_id, &outcomes);
+                            if let Some(ack) = ack {
+                                let _ = ack.send(Ok(outcomes.len() as u32));
+                            }
                         }
                         None => {
                             triggers_open = false;
@@ -251,6 +286,6 @@ impl FleetStatusPublisher {
     }
 }
 
-async fn recv_trigger(rx: &mut mpsc::UnboundedReceiver<Option<String>>) -> Option<Option<String>> {
+async fn recv_trigger(rx: &mut mpsc::UnboundedReceiver<TriggerRequest>) -> Option<TriggerRequest> {
     rx.recv().await
 }

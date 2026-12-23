@@ -4,8 +4,10 @@
 //! implements: d8c719b012145b9b307e8d027ee7dd62c47adcbf2160d6c2cca6691e5bee5132@d8c719b012145b9b307e8d027ee7dd62c47adcbf2160d6c2cca6691e5bee5132
 //! implements: d3b7c5cd439c7e4144a4bd150dbb56fd24993bcbbbd83a7f3ab7fdf4075bb6dc@d3b7c5cd439c7e4144a4bd150dbb56fd24993bcbbbd83a7f3ab7fdf4075bb6dc
 //! implements: 11ddfa047ae1d944bf72e67523b40dfdb3ac815811286415104e3f34124f944c@11ddfa047ae1d944bf72e67523b40dfdb3ac815811286415104e3f34124f944c
+//! implements: 47bb6cfaad791a407e8338324d0b3dc2cb9aff30d17e770ced0f08865bb67631@47bb6cfaad791a407e8338324d0b3dc2cb9aff30d17e770ced0f08865bb67631
 //! task: 5de81807ed449492944380b7075d8b50c8f146235ae42addfa673bbd66a14189@e50aafdc5d0b23830f8aa82cd8ace0d63dca2656c695d82a5d071015fe5be204
 //! task: b74b56cd5f3847cbdcd74117416e646289c8701a637d55dddd1cc69a89580fb8@fd7e05fe03c56534dc8eb03f566a78bfea766083fbc709d2f3b2c7df978fb1b6
+//! task: 200c52fd3dfb2652b283566ca7f8710d295b325463314f42fc1fcc2500219ed5@5fcfeafd74b68dfda6b0fe9029f90f6a4372f5e8e1249dbb2519a6d5fd4030b4
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -296,6 +298,18 @@ impl DaemonConfig {
                     resolved.flake_repo = Some(PathBuf::from(flake));
                 }
                 resolved.auto_update = n.auto_update;
+                if let Some(require_external_confirm) = n.require_external_confirm {
+                    resolved.require_external_confirm = require_external_confirm;
+                }
+                if let Some(secs) = n.rollback_timeout_secs {
+                    if secs == 0 {
+                        return Err(ConfigError::InvalidValue {
+                            field: "nix.rollback_timeout_secs".into(),
+                            detail: "must be >= 1 second".into(),
+                        });
+                    }
+                    resolved.default_rollback_timeout_secs = Some(secs);
+                }
                 resolved.proxy_env = proxy_env.clone();
                 Some(resolved)
             }
