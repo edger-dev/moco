@@ -2,16 +2,19 @@
 //!
 //! implements: fed7285e600f2b1f2dc5d3eecc5aed94c2c30271fa59ca0b34232b9081720eaa@fed7285e600f2b1f2dc5d3eecc5aed94c2c30271fa59ca0b34232b9081720eaa
 //! implements: 3aa206d0a5ecd433ea159c78d3176934e98adef12bcca380b42ccf2b1ced591b@3aa206d0a5ecd433ea159c78d3176934e98adef12bcca380b42ccf2b1ced591b
+//! implements: 11ddfa047ae1d944bf72e67523b40dfdb3ac815811286415104e3f34124f944c@11ddfa047ae1d944bf72e67523b40dfdb3ac815811286415104e3f34124f944c
 //! task: 5de81807ed449492944380b7075d8b50c8f146235ae42addfa673bbd66a14189@83d377332b86047ccc561ec9828ed228e8f8904bcb040872f7c43e07a517e461
+//! task: b74b56cd5f3847cbdcd74117416e646289c8701a637d55dddd1cc69a89580fb8@fd7e05fe03c56534dc8eb03f566a78bfea766083fbc709d2f3b2c7df978fb1b6
 
 use facet::Facet;
 
 use crate::engine::IncusEngine;
 use crate::error::IncusError;
 use crate::schema::ContainerStatus;
+pub use crate::schema::JobReply;
 
 /// Methods answered by the `moco-incus` wire surface.
-pub const METHODS: &[&str] = &["status"];
+pub const METHODS: &[&str] = &["status", "snapshot", "restore", "update"];
 
 /// Request payload for `status`.
 #[derive(Facet, Debug, Clone, PartialEq, Eq)]
@@ -21,6 +24,28 @@ pub struct StatusRequest {}
 #[derive(Facet, Debug, Clone, PartialEq, Eq)]
 pub struct StatusReply {
     pub containers: Vec<ContainerStatus>,
+}
+
+/// Request payload for `snapshot`.
+#[derive(Facet, Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotRequest {
+    pub name: String,
+    pub label: String,
+}
+
+/// Request payload for `restore`.
+#[derive(Facet, Debug, Clone, PartialEq, Eq)]
+pub struct RestoreRequest {
+    pub name: String,
+    pub snapshot: String,
+}
+
+/// Request payload for `update`.
+#[derive(Facet, Debug, Clone, PartialEq, Eq)]
+pub struct UpdateRequest {
+    pub name: String,
+    #[facet(default, skip_serializing_if = Option::is_none)]
+    pub target_sha: Option<String>,
 }
 
 /// Why a dispatched `moco-incus` wire call could not be answered.
@@ -95,6 +120,21 @@ pub fn dispatch(engine: &IncusEngine, method: &str, request: &[u8]) -> Result<Ve
             let _: StatusRequest = read(method, request)?;
             let containers = engine.status()?;
             write(method, &StatusReply { containers })
+        }
+        "snapshot" => {
+            let req: SnapshotRequest = read(method, request)?;
+            let reply = engine.snapshot(&req.name, &req.label)?;
+            write(method, &reply)
+        }
+        "restore" => {
+            let req: RestoreRequest = read(method, request)?;
+            let reply = engine.restore(&req.name, &req.snapshot)?;
+            write(method, &reply)
+        }
+        "update" => {
+            let req: UpdateRequest = read(method, request)?;
+            let reply = engine.update(&req.name, req.target_sha.as_deref())?;
+            write(method, &reply)
         }
         other => Err(WireError::UnknownMethod(other.to_string())),
     }

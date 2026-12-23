@@ -210,3 +210,71 @@ job {{ enabled true, connector_id "jobs-0", state_dir "{}" }}
     let pub_cells = wired.publisher.cell_names();
     assert_eq!(pub_cells, vec!["repo", "nix", "incus"]);
 }
+
+#[test]
+fn loads_proxy_env_defaults_job_state_dir_and_shares_job_registry_across_cells() {
+    let dir = TempDir::new().expect("tempdir");
+    let xdg_state = dir.path().join("xdg-state");
+    let cfg_path = dir.path().join("node.styx");
+    std::fs::write(
+        &cfg_path,
+        r#"
+node_id "proxy-node"
+hub_addr "tcp://127.0.0.1:15400"
+proxy_env {
+  HTTP_PROXY "http://127.0.0.1:8888"
+  HTTPS_PROXY "http://127.0.0.1:8888"
+}
+nix {
+  enabled true
+  platform "nixos"
+}
+job {}
+"#,
+    )
+    .expect("write config");
+
+    let cfg = DaemonConfig::load_with_env(env_map(&[
+        ("MOCO_NODE_CONFIG", cfg_path.to_str().expect("utf8")),
+        ("XDG_STATE_HOME", xdg_state.to_str().expect("utf8")),
+    ]))
+    .expect("load config with proxy_env and default job state_dir");
+
+    assert_eq!(
+        cfg.proxy_env.get("HTTP_PROXY").map(String::as_str),
+        Some("http://127.0.0.1:8888")
+    );
+    assert_eq!(
+        cfg.nix
+            .as_ref()
+            .expect("nix configured")
+            .proxy_env
+            .get("HTTPS_PROXY")
+            .map(String::as_str),
+        Some("http://127.0.0.1:8888")
+    );
+
+    let job_cfg = cfg.job.as_ref().expect("job block defaults enabled=true");
+    assert_eq!(
+        job_cfg.state_dir.as_deref(),
+        Some(
+            xdg_state
+                .join("moco-node")
+                .join("jobs")
+                .to_string_lossy()
+                .as_ref()
+        )
+    );
+
+    let wired = build_node(&cfg).expect("build wired node");
+    let descriptors: Vec<String> = wired
+        .node_config
+        .connectors
+        .iter()
+        .map(|d| d.id.clone())
+        .collect();
+    assert!(descriptors.contains(&"jobs-0".to_string()));
+    assert!(descriptors.contains(&"repo-0".to_string()));
+    assert!(descriptors.contains(&"nix-0".to_string()));
+    assert!(xdg_state.join("moco-node").join("jobs").exists());
+}

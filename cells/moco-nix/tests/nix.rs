@@ -3,18 +3,30 @@
 //! implements: 5da5011c4a641588948428b8324df01b955067a49634ee470748222aeb911422@5da5011c4a641588948428b8324df01b955067a49634ee470748222aeb911422
 //! implements: 3aa206d0a5ecd433ea159c78d3176934e98adef12bcca380b42ccf2b1ced591b@3aa206d0a5ecd433ea159c78d3176934e98adef12bcca380b42ccf2b1ced591b
 
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
 
 use moco_core::{Cell, Func};
-use moco_nix::wire::{self, StatusReply, StatusRequest, WireError};
-use moco_nix::{NixCell, NixConfig, NixEngine, Platform, StatusNix};
+use moco_job::{JobId, JobRegistry, JobStatus};
+use moco_nix::wire::{
+    self, SetAutoUpdateReply, SetAutoUpdateRequest, StatusReply, StatusRequest, UpdateReply,
+    UpdateRequest, UpdateScope, WireError,
+};
+use moco_nix::{
+    NixCell, NixCommands, NixConfig, NixEngine, NixError, Platform, SetAutoUpdateFunc, StatusNix,
+    UpdateFunc,
+};
 use tempfile::TempDir;
 
 #[test]
 fn cell_and_func_specs_match_contract() {
     assert_eq!(NixCell::SPEC.name, "nix");
     assert_eq!(StatusNix::SPEC.name, "status");
-    assert_eq!(wire::METHODS, &["status"]);
+    assert_eq!(UpdateFunc::SPEC.name, "update");
+    assert_eq!(SetAutoUpdateFunc::SPEC.name, "set_auto_update");
+    assert_eq!(wire::METHODS, &["status", "update", "set_auto_update"]);
 }
 
 #[test]
@@ -49,6 +61,7 @@ fn nixos_reads_system_and_home_manager_generations_from_symlinks() {
         system_profiles_dir: Some(sys_profiles),
         home_manager_profile: Some(hm_profile),
         auto_update: true,
+        ..Default::default()
     });
 
     let status = engine.status();
@@ -88,6 +101,7 @@ fn darwin_reads_system_without_home_manager() {
         system_profiles_dir: Some(sys_profiles),
         home_manager_profile: None,
         auto_update: false,
+        ..Default::default()
     });
 
     let status = engine.status();
@@ -120,6 +134,7 @@ fn standalone_hm_reads_only_home_manager_and_handles_missing_links() {
         system_profiles_dir: None,
         home_manager_profile: Some(hm_profile),
         auto_update: false,
+        ..Default::default()
     });
 
     let status = engine.status();
@@ -136,6 +151,7 @@ fn standalone_hm_reads_only_home_manager_and_handles_missing_links() {
         system_profiles_dir: Some(dir.path().join("no-such-profiles")),
         home_manager_profile: Some(dir.path().join("no-such-hm")),
         auto_update: false,
+        ..Default::default()
     });
     let empty_status = empty_engine.status();
     assert!(empty_status.system.is_none());
@@ -168,6 +184,7 @@ fn wire_dispatch_round_trips_status_and_rejects_unknown_or_malformed() {
         system_profiles_dir: Some(sys_profiles),
         home_manager_profile: None,
         auto_update: true,
+        ..Default::default()
     });
 
     let req = wire::encode(&StatusRequest {}).expect("encode status request");
@@ -187,4 +204,304 @@ fn wire_dispatch_round_trips_status_and_rejects_unknown_or_malformed() {
     let bad_req = wire::dispatch(&engine, "status", b"not valid styx{{{")
         .expect_err("malformed request must be refused");
     assert!(matches!(bad_req, WireError::Request { .. }));
+}
+
+#[allow(clippy::expect_used, reason = "test harness helper")]
+fn write_script(path: &Path, body: &str) -> String {
+    std::fs::write(path, body).expect("write script");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod script");
+    path.to_string_lossy().into_owned()
+}
+
+#[allow(clippy::expect_used, reason = "test harness helper")]
+fn run_git(cwd: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test User")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test User")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn update_dry_build_only_runs_build_and_never_runs_switch() {
+    let dir = TempDir::new().expect("tempdir");
+    let log = dir.path().join("events.log");
+    let build_sh = write_script(
+        &dir.path().join("build.sh"),
+        &format!("#!/bin/sh\necho build >> '{}'\n", log.display()),
+    );
+    let switch_sh = write_script(
+        &dir.path().join("switch.sh"),
+        &format!("#!/bin/sh\necho switch >> '{}'\n", log.display()),
+    );
+
+    let jobs = Arc::new(JobRegistry::ungoverned().expect("job registry"));
+    let engine = NixEngine::new(NixConfig {
+        platform: Platform::NixOS,
+        commands: Some(NixCommands {
+            system_build: vec![build_sh],
+            system_switch: vec![switch_sh],
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .with_jobs(Arc::clone(&jobs));
+
+    let reply = engine
+        .update(UpdateRequest {
+            target_sha: None,
+            scope: UpdateScope::System,
+            dry_build_only: true,
+        })
+        .expect("dry build starts");
+    let outcome = jobs
+        .wait(&JobId::new(&reply.job_id))
+        .expect("wait dry build");
+    assert_eq!(outcome.status, JobStatus::Done { code: 0 });
+
+    let recorded = std::fs::read_to_string(&log).expect("read events log");
+    assert_eq!(recorded.lines().collect::<Vec<_>>(), vec!["build"]);
+}
+
+#[test]
+fn update_build_failure_never_runs_switch() {
+    let dir = TempDir::new().expect("tempdir");
+    let log = dir.path().join("events.log");
+    let build_sh = write_script(
+        &dir.path().join("build-fail.sh"),
+        &format!(
+            "#!/bin/sh\necho build-fail >> '{}'\nexit 42\n",
+            log.display()
+        ),
+    );
+    let switch_sh = write_script(
+        &dir.path().join("switch.sh"),
+        &format!("#!/bin/sh\necho switch >> '{}'\n", log.display()),
+    );
+
+    let jobs = Arc::new(JobRegistry::ungoverned().expect("job registry"));
+    let engine = NixEngine::new(NixConfig {
+        platform: Platform::NixOS,
+        commands: Some(NixCommands {
+            system_build: vec![build_sh],
+            system_switch: vec![switch_sh],
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .with_jobs(Arc::clone(&jobs));
+
+    let reply = engine
+        .update(UpdateRequest {
+            target_sha: None,
+            scope: UpdateScope::System,
+            dry_build_only: false,
+        })
+        .expect("update job starts");
+    let outcome = jobs
+        .wait(&JobId::new(&reply.job_id))
+        .expect("wait failed build");
+    assert_eq!(outcome.status, JobStatus::Done { code: 42 });
+
+    let recorded = std::fs::read_to_string(&log).expect("read events log");
+    assert_eq!(recorded.lines().collect::<Vec<_>>(), vec!["build-fail"]);
+}
+
+#[test]
+fn update_happy_path_runs_build_before_switch_for_both_scopes() {
+    let dir = TempDir::new().expect("tempdir");
+    let log = dir.path().join("events.log");
+    let sys_build = write_script(
+        &dir.path().join("sys-build.sh"),
+        &format!("#!/bin/sh\necho sys-build >> '{}'\n", log.display()),
+    );
+    let sys_switch = write_script(
+        &dir.path().join("sys-switch.sh"),
+        &format!("#!/bin/sh\necho sys-switch >> '{}'\n", log.display()),
+    );
+    let hm_build = write_script(
+        &dir.path().join("hm-build.sh"),
+        &format!("#!/bin/sh\necho hm-build >> '{}'\n", log.display()),
+    );
+    let hm_switch = write_script(
+        &dir.path().join("hm-switch.sh"),
+        &format!("#!/bin/sh\necho hm-switch >> '{}'\n", log.display()),
+    );
+
+    let jobs = Arc::new(JobRegistry::ungoverned().expect("job registry"));
+    let engine = NixEngine::new(NixConfig {
+        platform: Platform::NixOS,
+        commands: Some(NixCommands {
+            system_build: vec![sys_build],
+            system_switch: vec![sys_switch],
+            home_manager_build: vec![hm_build],
+            home_manager_switch: vec![hm_switch],
+        }),
+        ..Default::default()
+    })
+    .with_jobs(Arc::clone(&jobs));
+
+    let req = wire::encode(&UpdateRequest {
+        target_sha: None,
+        scope: UpdateScope::Both,
+        dry_build_only: false,
+    })
+    .expect("encode update request");
+    let raw = wire::dispatch(&engine, "update", &req).expect("dispatch update");
+    let reply: UpdateReply = wire::decode(&raw).expect("decode update reply");
+
+    let outcome = jobs.wait(&JobId::new(&reply.job_id)).expect("wait update");
+    assert_eq!(outcome.status, JobStatus::Done { code: 0 });
+
+    let recorded = std::fs::read_to_string(&log).expect("read events log");
+    assert_eq!(
+        recorded.lines().collect::<Vec<_>>(),
+        vec!["sys-build", "hm-build", "sys-switch", "hm-switch"]
+    );
+}
+
+#[test]
+fn update_validates_clean_flake_repo_and_target_sha() {
+    let dir = TempDir::new().expect("tempdir");
+    let flake = dir.path().join("flake");
+    std::fs::create_dir(&flake).expect("mkdir flake");
+    run_git(&flake, &["init", "-b", "main"]);
+    std::fs::write(flake.join("flake.nix"), "{}\n").expect("write flake.nix");
+    run_git(&flake, &["add", "flake.nix"]);
+    run_git(&flake, &["commit", "-m", "init flake"]);
+    let head_sha = run_git(&flake, &["rev-parse", "HEAD"]);
+
+    let noop = write_script(&dir.path().join("noop.sh"), "#!/bin/sh\nexit 0\n");
+    let jobs = Arc::new(JobRegistry::ungoverned().expect("job registry"));
+    let engine = NixEngine::new(NixConfig {
+        platform: Platform::NixOS,
+        flake_repo: Some(flake.clone()),
+        commands: Some(NixCommands {
+            system_build: vec![noop.clone()],
+            system_switch: vec![noop],
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .with_jobs(Arc::clone(&jobs));
+
+    // Dirty flake repo is refused.
+    std::fs::write(flake.join("untracked.nix"), "dirty\n").expect("write dirty");
+    let dirty_err = engine
+        .update(UpdateRequest {
+            target_sha: Some(head_sha.clone()),
+            scope: UpdateScope::System,
+            dry_build_only: true,
+        })
+        .expect_err("dirty flake repo must be refused");
+    assert!(
+        matches!(dirty_err, NixError::DirtyFlakeRepo { .. }),
+        "expected DirtyFlakeRepo, got {dirty_err:?}"
+    );
+    std::fs::remove_file(flake.join("untracked.nix")).expect("remove dirty");
+
+    // Mismatched target_sha is refused.
+    let mismatch_err = engine
+        .update(UpdateRequest {
+            target_sha: Some("0000000000000000000000000000000000000000".into()),
+            scope: UpdateScope::System,
+            dry_build_only: true,
+        })
+        .expect_err("mismatched target_sha must be refused");
+    assert!(
+        matches!(mismatch_err, NixError::TargetShaMismatch { .. }),
+        "expected TargetShaMismatch, got {mismatch_err:?}"
+    );
+
+    // Matching target_sha succeeds.
+    let ok_reply = engine
+        .update(UpdateRequest {
+            target_sha: Some(head_sha),
+            scope: UpdateScope::System,
+            dry_build_only: true,
+        })
+        .expect("matching target_sha succeeds");
+    let outcome = jobs
+        .wait(&JobId::new(&ok_reply.job_id))
+        .expect("wait matching sha update");
+    assert_eq!(outcome.status, JobStatus::Done { code: 0 });
+}
+
+#[test]
+fn update_tracks_active_job_id_and_enforces_single_flight() {
+    let dir = TempDir::new().expect("tempdir");
+    let slow_build = write_script(&dir.path().join("slow.sh"), "#!/bin/sh\nsleep 0.5\n");
+    let jobs = Arc::new(JobRegistry::ungoverned().expect("job registry"));
+    let engine = NixEngine::new(NixConfig {
+        platform: Platform::NixOS,
+        commands: Some(NixCommands {
+            system_build: vec![slow_build.clone()],
+            system_switch: vec![slow_build],
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .with_jobs(Arc::clone(&jobs));
+
+    assert_eq!(engine.status().active_job_id, None);
+
+    let reply = engine
+        .update(UpdateRequest {
+            target_sha: None,
+            scope: UpdateScope::System,
+            dry_build_only: true,
+        })
+        .expect("start slow update");
+
+    assert_eq!(
+        engine.status().active_job_id.as_deref(),
+        Some(reply.job_id.as_str())
+    );
+
+    let second = engine
+        .update(UpdateRequest {
+            target_sha: None,
+            scope: UpdateScope::System,
+            dry_build_only: true,
+        })
+        .expect_err("concurrent update must be refused");
+    assert!(
+        matches!(second, NixError::UpdateInProgress { ref active_job_id } if active_job_id == &reply.job_id),
+        "expected UpdateInProgress, got {second:?}"
+    );
+
+    let outcome = jobs.wait(&JobId::new(&reply.job_id)).expect("wait slow");
+    assert_eq!(outcome.status, JobStatus::Done { code: 0 });
+    assert_eq!(engine.status().active_job_id, None);
+}
+
+#[test]
+fn set_auto_update_toggles_runtime_flag_and_round_trips_over_wire() {
+    let engine = NixEngine::new(NixConfig {
+        platform: Platform::NixOS,
+        auto_update: false,
+        ..Default::default()
+    });
+
+    assert!(!engine.status().auto_update);
+
+    let req = wire::encode(&SetAutoUpdateRequest { enabled: true }).expect("encode toggle");
+    let raw = wire::dispatch(&engine, "set_auto_update", &req).expect("dispatch set_auto_update");
+    let reply: SetAutoUpdateReply = wire::decode(&raw).expect("decode toggle reply");
+    assert!(reply.auto_update);
+    assert!(engine.status().auto_update);
+
+    let disabled = engine.set_auto_update(false);
+    assert!(!disabled.auto_update);
+    assert!(!engine.status().auto_update);
 }

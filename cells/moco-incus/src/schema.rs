@@ -56,3 +56,9 @@ pub struct ContainerStatus {
     pub nixos_gen: Option<ContainerGenInfo>,
     pub snapshots: Vec<SnapshotInfo>,
 }
+
+/// Reply returned when an Incus mutation job is accepted and started via `moco-job`.
+#[derive(Facet, Debug, Clone, PartialEq, Eq)]
+pub struct JobReply {
+    pub job_id: String,
+}

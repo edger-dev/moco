@@ -16,10 +16,11 @@ use hub_protocol::{
     ConnectorKind, HubEvent, LinkLabel, LinkSelector, NodeError, NodeId, RouteError, RoutedCall,
 };
 use moco_hub::{
-    ByteDispatchConnector, FleetStatusPublisher, IncusConnector, NixConnector, RepoConnector,
-    SharedConnector, fleet_topic, status_trigger_channel,
+    ByteDispatchConnector, FleetStatusPublisher, IncusConnector, JobConnector, NixConnector,
+    RepoConnector, SharedConnector, fleet_topic, status_trigger_channel,
 };
 use moco_incus::{ContainerKind, ContainerState, IncusConfig, IncusEngine};
+use moco_job::{JobRegistry, JobStatus};
 use moco_nix::{NixConfig, NixEngine, NixStatus, Platform};
 use moco_repo::{RepoConfig, RepoEngine};
 use node::connector::Connector as _;
@@ -118,6 +119,7 @@ fn setup_test_engines() -> (
         system_profiles_dir: Some(sys_profiles),
         home_manager_profile: None,
         auto_update: true,
+        ..Default::default()
     }));
 
     // 3. Fake incus binary script.
@@ -137,6 +139,7 @@ fn setup_test_engines() -> (
     let incus_engine = Arc::new(IncusEngine::new(IncusConfig {
         self_node_ids,
         incus_bin: Some(fake_incus),
+        ..Default::default()
     }));
 
     (dir, bare, repo_engine, nix_engine, incus_engine)
@@ -547,5 +550,283 @@ async fn authenticated_hub_accepts_retained_snapshots_from_the_publisher_session
     let _ = tokio::time::timeout(Duration::from_secs(3), pub_task)
         .await
         .expect("publisher exits on shutdown");
+    hub_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_via_repo_rpc_streams_via_jobs_connector_and_republishes_retained_snapshot() {
+    let (dir, bare, repo_engine, nix_engine, incus_engine) = setup_test_engines();
+    let jobs = Arc::new(JobRegistry::ungoverned().expect("job registry"));
+    let repo_engine = Arc::new((*repo_engine).clone().with_jobs(Arc::clone(&jobs)));
+    let nix_engine = Arc::new((*nix_engine).clone().with_jobs(Arc::clone(&jobs)));
+    let incus_engine = Arc::new((*incus_engine).clone().with_jobs(Arc::clone(&jobs)));
+
+    // Push a new upstream commit on bare remote.
+    let peer = dir.path().join("peer-sync");
+    run_git(
+        dir.path(),
+        &[
+            "clone",
+            bare.to_str().expect("utf8"),
+            peer.to_str().expect("utf8"),
+        ],
+    );
+    std::fs::write(peer.join("synced.txt"), "slice3\n").expect("write synced");
+    run_git(&peer, &["add", "synced.txt"]);
+    run_git(&peer, &["commit", "-m", "slice 3 upstream commit"]);
+    let expected_sha = run_git(&peer, &["rev-parse", "HEAD"]);
+    run_git(&peer, &["push", "origin", "main"]);
+
+    // Spin up real in-process ServedHub.
+    let hub = ServedHub::new();
+    let listener = HubListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tcp hub");
+    let addr = listener.local_addr().to_string();
+    let hub_task = tokio::spawn(listener.serve(hub));
+
+    let (trigger, mut trigger_rx) = status_trigger_channel();
+    let repo: Arc<dyn node::connector::Connector> =
+        Arc::new(RepoConnector::new("repo-0", repo_engine).with_status_trigger(trigger.clone()));
+    let nix: Arc<dyn node::connector::Connector> =
+        Arc::new(NixConnector::new("nix-0", nix_engine).with_status_trigger(trigger.clone()));
+    let incus: Arc<dyn node::connector::Connector> =
+        Arc::new(IncusConnector::new("incus-0", incus_engine).with_status_trigger(trigger));
+
+    let mut connectors = Connectors::new();
+    connectors.register(Box::new(SharedConnector(Arc::clone(&repo))));
+    connectors.register(Box::new(SharedConnector(Arc::clone(&nix))));
+    connectors.register(Box::new(SharedConnector(Arc::clone(&incus))));
+    connectors.register(Box::new(JobConnector::new("jobs-0", Arc::clone(&jobs))));
+    let descriptors = connectors.descriptors();
+    let connectors = Arc::new(connectors);
+
+    let node_id = "fleet-slice3-node";
+    let publisher = Arc::new(
+        FleetStatusPublisher::new(node_id)
+            .with_cell("repo", Arc::clone(&repo))
+            .with_cell("nix", Arc::clone(&nix))
+            .with_cell("incus", Arc::clone(&incus)),
+    );
+
+    let endpoint = HubEndpoint(format!("tcp://{addr}"));
+    let node_cfg = NodeConfig::new(
+        NodeId(node_id.to_string()),
+        LinkLabel::stable(),
+        Some(endpoint.clone()),
+        descriptors,
+        "0.1.0-dev".to_string(),
+    )
+    .expect("node config");
+
+    let link = node::tcp::dial(&endpoint)
+        .await
+        .expect("dial ok")
+        .expect("tcp connected");
+    let connection = node::serve_and_register_with(link, &node_cfg, Arc::clone(&connectors))
+        .await
+        .expect("serve and register");
+
+    let pub_conn = connection.clone();
+    let pub_ref = Arc::clone(&publisher);
+    let pub_cfg = node_cfg.clone();
+    let pub_task = tokio::spawn(async move {
+        moco_hub::run_connected_session(
+            &pub_conn,
+            &pub_cfg,
+            &pub_ref,
+            Duration::from_secs(60),
+            &mut trigger_rx,
+        )
+        .await
+    });
+
+    // Live subscriber watching `"fleet."` for retained updates.
+    let sub_client = consumer_tcp(&addr).await;
+    let (ev_tx, mut ev_rx) = vox::channel::<HubEvent>();
+    let sub_clone = sub_client.clone();
+    tokio::spawn(async move {
+        let _ = sub_clone
+            .subscribe_events("fleet.".to_string(), ev_tx)
+            .await;
+    });
+    let hello = recv_event(&mut ev_rx).await;
+    assert_eq!(hello.topic, hub_protocol::SUBSCRIBED_TOPIC);
+
+    let consumer = consumer_tcp(&addr).await;
+    let target = LinkSelector::node(NodeId(node_id.to_string()));
+
+    // Fetch first so origin/main points at expected_sha.
+    let fetch_req = moco_repo::wire::encode(&moco_repo::wire::FetchRequest {
+        name: Some("moco".into()),
+    })
+    .expect("encode fetch");
+    consumer
+        .route(
+            target.clone(),
+            RoutedCall {
+                connector: "repo-0".into(),
+                method: "fetch".into(),
+                payload: fetch_req,
+            },
+        )
+        .await
+        .expect("fetch rpc");
+
+    // Trigger `sync` via `repo-0`.
+    let sync_req = moco_repo::wire::encode(&moco_repo::wire::SyncRequest {
+        name: "moco".into(),
+        target_sha: None,
+    })
+    .expect("encode sync");
+    let sync_rpc = consumer
+        .route(
+            target.clone(),
+            RoutedCall {
+                connector: "repo-0".into(),
+                method: "sync".into(),
+                payload: sync_req,
+            },
+        )
+        .await
+        .expect("sync rpc");
+    let sync_reply: moco_repo::wire::SyncReply =
+        moco_repo::wire::decode(&sync_rpc.payload).expect("decode sync reply");
+
+    // Wait for the job via `jobs-0` `"wait"` RPC and tail its output via `"tail"`.
+    let wait_req = moco_job::wire::encode(&moco_job::wire::WaitRequest {
+        id: sync_reply.job_id.clone(),
+    })
+    .expect("encode wait");
+    let wait_rpc = consumer
+        .route(
+            target.clone(),
+            RoutedCall {
+                connector: "jobs-0".into(),
+                method: "wait".into(),
+                payload: wait_req,
+            },
+        )
+        .await
+        .expect("wait rpc");
+    let wait_reply: moco_job::wire::WaitReply =
+        moco_job::wire::decode(&wait_rpc.payload).expect("decode wait reply");
+    assert_eq!(wait_reply.status, JobStatus::Done { code: 0 });
+
+    let tail_req = moco_job::wire::encode(&moco_job::wire::TailRequest {
+        id: sync_reply.job_id.clone(),
+        offset: 0,
+    })
+    .expect("encode tail");
+    let tail_rpc = consumer
+        .route(
+            target.clone(),
+            RoutedCall {
+                connector: "jobs-0".into(),
+                method: "tail".into(),
+                payload: tail_req,
+            },
+        )
+        .await
+        .expect("tail rpc");
+    let tail_reply: moco_job::wire::TailReply =
+        moco_job::wire::decode(&tail_rpc.payload).expect("decode tail reply");
+    let log_text = String::from_utf8_lossy(&tail_reply.bytes);
+    assert!(
+        log_text.contains("Fast-forward") || log_text.contains("Updating"),
+        "expected git fast-forward output from jobs-0 tail, got: {log_text:?}"
+    );
+
+    // Toggle `set_auto_sync` and `set_auto_update` via RPC and expect immediate retained republishes.
+    let toggle_repo = moco_repo::wire::encode(&moco_repo::wire::SetAutoSyncRequest {
+        name: "moco".into(),
+        enabled: false,
+    })
+    .expect("encode toggle repo");
+    consumer
+        .route(
+            target.clone(),
+            RoutedCall {
+                connector: "repo-0".into(),
+                method: "set_auto_sync".into(),
+                payload: toggle_repo,
+            },
+        )
+        .await
+        .expect("set_auto_sync rpc");
+
+    let toggle_nix =
+        moco_nix::wire::encode(&moco_nix::wire::SetAutoUpdateRequest { enabled: false })
+            .expect("encode toggle nix");
+    consumer
+        .route(
+            target,
+            RoutedCall {
+                connector: "nix-0".into(),
+                method: "set_auto_update".into(),
+                payload: toggle_nix,
+            },
+        )
+        .await
+        .expect("set_auto_update rpc");
+
+    // Live subscriber must see a `fleet.<node>.repo` event with `head_sha == expected_sha`
+    // and `behind == 0`, AND a `fleet.<node>.nix` event with `auto_update == false`.
+    let repo_topic = fleet_topic(node_id, "repo");
+    let nix_topic = fleet_topic(node_id, "nix");
+    let mut saw_synced_repo = false;
+    let mut saw_toggled_nix = false;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(saw_synced_repo && saw_toggled_nix) && tokio::time::Instant::now() < deadline {
+        let ev = recv_event(&mut ev_rx).await;
+        if ev.topic == repo_topic {
+            let snap: moco_repo::wire::StatusReply =
+                moco_repo::wire::decode(&ev.payload).expect("decode repo snap");
+            if snap.repos[0].head_sha == expected_sha && snap.repos[0].behind == 0 {
+                saw_synced_repo = true;
+            }
+        } else if ev.topic == nix_topic {
+            let snap: NixStatus = moco_nix::wire::decode(&ev.payload).expect("decode nix snap");
+            if !snap.auto_update {
+                saw_toggled_nix = true;
+            }
+        }
+    }
+    assert!(
+        saw_synced_repo,
+        "live subscriber must observe post-sync retained repo snapshot with head_sha={expected_sha}"
+    );
+    assert!(
+        saw_toggled_nix,
+        "live subscriber must observe post-toggle retained nix snapshot with auto_update=false"
+    );
+
+    // Late subscriber after disconnect also sees the synced retained repo snapshot.
+    let _ = connection.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(3), pub_task)
+        .await
+        .expect("publisher exited");
+
+    let late = consumer_tcp(&addr).await;
+    let (late_tx, mut late_rx) = vox::channel::<HubEvent>();
+    let late_clone = late.clone();
+    tokio::spawn(async move {
+        let _ = late_clone
+            .subscribe_events("fleet.".to_string(), late_tx)
+            .await;
+    });
+    let _ = recv_event(&mut late_rx).await;
+    let mut late_repo_sha = None;
+    for _ in 0..3 {
+        let ev = recv_event(&mut late_rx).await;
+        if ev.topic == repo_topic {
+            let snap: moco_repo::wire::StatusReply =
+                moco_repo::wire::decode(&ev.payload).expect("decode late repo");
+            late_repo_sha = Some(snap.repos[0].head_sha.clone());
+        }
+    }
+    assert_eq!(late_repo_sha.as_deref(), Some(expected_sha.as_str()));
+
     hub_task.abort();
 }

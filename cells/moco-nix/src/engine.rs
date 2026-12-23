@@ -5,28 +5,63 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
+use moco_job::JobRegistry;
+
 use crate::config::NixConfig;
-use crate::schema::{GenInfo, NixStatus};
+use crate::error::NixError;
+use crate::schema::{GenInfo, NixStatus, UpdateReply, UpdateRequest};
 
 const MAX_SYMLINK_DEPTH: usize = 16;
 
-/// Pure-Rust Nix profile symlink inspection engine.
-#[derive(Debug, Clone)]
+/// Nix profile symlink inspection and Tier 1 guarded update engine.
+#[derive(Clone)]
 pub struct NixEngine {
     config: NixConfig,
+    jobs: Option<Arc<JobRegistry>>,
+}
+
+impl std::fmt::Debug for NixEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NixEngine")
+            .field("config", &self.config)
+            .field("has_jobs", &self.jobs.is_some())
+            .finish()
+    }
 }
 
 impl NixEngine {
     /// Create a new engine from `config`.
     pub fn new(config: NixConfig) -> Self {
-        Self { config }
+        Self { config, jobs: None }
+    }
+
+    /// Attach a shared [`JobRegistry`] used to execute guarded `update` mutations.
+    pub fn with_jobs(mut self, jobs: Arc<JobRegistry>) -> Self {
+        self.jobs = Some(jobs);
+        self
+    }
+
+    /// Attached [`JobRegistry`], if any.
+    pub fn jobs(&self) -> Option<&Arc<JobRegistry>> {
+        self.jobs.as_ref()
     }
 
     /// Configured paths and flags.
     pub fn config(&self) -> &NixConfig {
         &self.config
+    }
+
+    /// Run a guarded Tier 1 Nix update via `moco-job`.
+    pub fn update(&self, _req: UpdateRequest) -> Result<UpdateReply, NixError> {
+        Err(NixError::Job("update not yet implemented".into()))
+    }
+
+    /// Toggle runtime `auto_update` and return refreshed [`NixStatus`].
+    pub fn set_auto_update(&self, _enabled: bool) -> NixStatus {
+        self.status()
     }
 
     /// Inspect active system and Home Manager generations directly from profile

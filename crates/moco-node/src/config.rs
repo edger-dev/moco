@@ -46,6 +46,8 @@ pub struct NixFileConfig {
     pub system_profiles_dir: Option<String>,
     #[facet(default, skip_serializing_if = Option::is_none)]
     pub home_manager_profile: Option<String>,
+    #[facet(default, skip_serializing_if = Option::is_none)]
+    pub flake_repo: Option<String>,
     #[facet(default)]
     pub auto_update: bool,
 }
@@ -92,6 +94,8 @@ pub struct FileConfig {
     #[facet(default, skip_serializing_if = Option::is_none)]
     pub status_interval_secs: Option<u64>,
     #[facet(default)]
+    pub proxy_env: BTreeMap<String, String>,
+    #[facet(default)]
     pub repos: Vec<RepoFileConfig>,
     #[facet(default, skip_serializing_if = Option::is_none)]
     pub nix: Option<NixFileConfig>,
@@ -110,6 +114,7 @@ pub struct DaemonConfig {
     pub auth_token: Option<String>,
     pub private_key_file: Option<PathBuf>,
     pub status_interval: Duration,
+    pub proxy_env: BTreeMap<String, String>,
     pub repos: Vec<RepoConfig>,
     pub nix: Option<NixConfig>,
     pub incus: Option<IncusConfig>,
@@ -282,6 +287,7 @@ impl DaemonConfig {
             Some(i) if i.enabled => Some(IncusConfig {
                 self_node_ids: i.self_node_ids,
                 incus_bin: i.incus_bin.map(PathBuf::from),
+                ..Default::default()
             }),
             _ => None,
         };
@@ -295,6 +301,7 @@ impl DaemonConfig {
             auth_token,
             private_key_file,
             status_interval: Duration::from_secs(status_interval_secs),
+            proxy_env: BTreeMap::new(),
             repos,
             nix,
             incus,

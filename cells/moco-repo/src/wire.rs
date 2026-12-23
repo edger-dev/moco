@@ -2,16 +2,19 @@
 //!
 //! implements: 0dd09b0aa525f1467371c56425d95119aa6c23d13aca17d97b24fccac3068f87@0dd09b0aa525f1467371c56425d95119aa6c23d13aca17d97b24fccac3068f87
 //! implements: 3aa206d0a5ecd433ea159c78d3176934e98adef12bcca380b42ccf2b1ced591b@3aa206d0a5ecd433ea159c78d3176934e98adef12bcca380b42ccf2b1ced591b
+//! implements: d8c719b012145b9b307e8d027ee7dd62c47adcbf2160d6c2cca6691e5bee5132@d8c719b012145b9b307e8d027ee7dd62c47adcbf2160d6c2cca6691e5bee5132
 //! task: 5de81807ed449492944380b7075d8b50c8f146235ae42addfa673bbd66a14189@83d377332b86047ccc561ec9828ed228e8f8904bcb040872f7c43e07a517e461
+//! task: b74b56cd5f3847cbdcd74117416e646289c8701a637d55dddd1cc69a89580fb8@fd7e05fe03c56534dc8eb03f566a78bfea766083fbc709d2f3b2c7df978fb1b6
 
 use facet::Facet;
 
 use crate::engine::RepoEngine;
 use crate::error::RepoError;
 use crate::schema::RepoStatus;
+pub use crate::schema::SyncReply;
 
 /// Methods answered by the `moco-repo` wire surface.
-pub const METHODS: &[&str] = &["status", "fetch"];
+pub const METHODS: &[&str] = &["status", "fetch", "sync", "set_auto_sync"];
 
 /// Request payload for `status`.
 #[derive(Facet, Debug, Clone, PartialEq, Eq)]
@@ -35,6 +38,24 @@ pub struct FetchRequest {
 pub struct FetchReply {
     pub repos: Vec<RepoStatus>,
 }
+
+/// Request payload for `sync`.
+#[derive(Facet, Debug, Clone, PartialEq, Eq)]
+pub struct SyncRequest {
+    pub name: String,
+    #[facet(default, skip_serializing_if = Option::is_none)]
+    pub target_sha: Option<String>,
+}
+
+/// Request payload for `set_auto_sync`.
+#[derive(Facet, Debug, Clone, PartialEq, Eq)]
+pub struct SetAutoSyncRequest {
+    pub name: String,
+    pub enabled: bool,
+}
+
+/// Reply payload for `set_auto_sync`.
+pub type SetAutoSyncReply = RepoStatus;
 
 /// Why a dispatched `moco-repo` wire call could not be answered.
 #[derive(Debug)]
@@ -117,6 +138,16 @@ pub fn dispatch(engine: &RepoEngine, method: &str, request: &[u8]) -> Result<Vec
             let req: FetchRequest = read(method, request)?;
             let repos = engine.fetch(req.name.as_deref())?;
             write(method, &FetchReply { repos })
+        }
+        "sync" => {
+            let req: SyncRequest = read(method, request)?;
+            let reply = engine.sync(&req.name, req.target_sha.as_deref())?;
+            write(method, &reply)
+        }
+        "set_auto_sync" => {
+            let req: SetAutoSyncRequest = read(method, request)?;
+            let status = engine.set_auto_sync(&req.name, req.enabled)?;
+            write(method, &status)
         }
         other => Err(WireError::UnknownMethod(other.to_string())),
     }

@@ -3,27 +3,82 @@
 //! implements: 0dd09b0aa525f1467371c56425d95119aa6c23d13aca17d97b24fccac3068f87@0dd09b0aa525f1467371c56425d95119aa6c23d13aca17d97b24fccac3068f87
 //! task: 5de81807ed449492944380b7075d8b50c8f146235ae42addfa673bbd66a14189@83d377332b86047ccc561ec9828ed228e8f8904bcb040872f7c43e07a517e461
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
+
+use moco_job::JobRegistry;
 
 use crate::error::RepoError;
-use crate::schema::{RepoConfig, RepoStatus};
+use crate::schema::{RepoConfig, RepoStatus, SyncReply};
 
-/// Read-only git status and fetch engine over a configured list of repositories.
-#[derive(Debug, Clone)]
+/// Git status, fetch, and Tier 1 guarded sync engine over a configured list of repositories.
+#[derive(Clone)]
 pub struct RepoEngine {
     repos: Vec<RepoConfig>,
+    jobs: Option<Arc<JobRegistry>>,
+    proxy_env: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for RepoEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RepoEngine")
+            .field("repos", &self.repos)
+            .field("has_jobs", &self.jobs.is_some())
+            .field("proxy_env", &self.proxy_env)
+            .finish()
+    }
 }
 
 impl RepoEngine {
     /// Create a new engine tracking `repos`.
     pub fn new(repos: Vec<RepoConfig>) -> Self {
-        Self { repos }
+        Self {
+            repos,
+            jobs: None,
+            proxy_env: BTreeMap::new(),
+        }
+    }
+
+    /// Attach a shared [`JobRegistry`] used to execute guarded `sync` mutations.
+    pub fn with_jobs(mut self, jobs: Arc<JobRegistry>) -> Self {
+        self.jobs = Some(jobs);
+        self
+    }
+
+    /// Configure proxy environment variables forwarded to git commands and sync jobs.
+    pub fn with_proxy_env(mut self, proxy_env: BTreeMap<String, String>) -> Self {
+        self.proxy_env = proxy_env;
+        self
+    }
+
+    /// Attached [`JobRegistry`], if any.
+    pub fn jobs(&self) -> Option<&Arc<JobRegistry>> {
+        self.jobs.as_ref()
+    }
+
+    /// Configured proxy environment variables.
+    pub fn proxy_env(&self) -> &BTreeMap<String, String> {
+        &self.proxy_env
     }
 
     /// Configured repositories.
     pub fn repos(&self) -> &[RepoConfig] {
         &self.repos
+    }
+
+    /// Guarded Tier 1 fast-forward sync executing via `moco-job`.
+    pub fn sync(&self, _name: &str, _target_sha: Option<&str>) -> Result<SyncReply, RepoError> {
+        Err(RepoError::Job("sync not yet implemented".into()))
+    }
+
+    /// Toggle runtime `auto_sync` for `name` and return refreshed [`RepoStatus`].
+    pub fn set_auto_sync(&self, name: &str, _enabled: bool) -> Result<RepoStatus, RepoError> {
+        Err(RepoError::UnknownRepo {
+            name: name.to_string(),
+            known: self.repos.iter().map(|r| r.name.clone()).collect(),
+        })
     }
 
     /// Inspect all configured repositories via the `git` CLI.

@@ -6,27 +6,66 @@
 use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
+
+use moco_job::JobRegistry;
 
 use crate::config::IncusConfig;
 use crate::error::IncusError;
 use crate::parse::parse_incus_list_json;
-use crate::schema::ContainerStatus;
+use crate::schema::{ContainerStatus, JobReply};
 
-/// Read-only Incus host inspection engine.
-#[derive(Debug, Clone)]
+/// Incus host inspection and Tier 1 guarded container mutation engine.
+#[derive(Clone)]
 pub struct IncusEngine {
     config: IncusConfig,
+    jobs: Option<Arc<JobRegistry>>,
+}
+
+impl std::fmt::Debug for IncusEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IncusEngine")
+            .field("config", &self.config)
+            .field("has_jobs", &self.jobs.is_some())
+            .finish()
+    }
 }
 
 impl IncusEngine {
     /// Create a new engine from `config`.
     pub fn new(config: IncusConfig) -> Self {
-        Self { config }
+        Self { config, jobs: None }
+    }
+
+    /// Attach a shared [`JobRegistry`] used to execute container mutations.
+    pub fn with_jobs(mut self, jobs: Arc<JobRegistry>) -> Self {
+        self.jobs = Some(jobs);
+        self
+    }
+
+    /// Attached [`JobRegistry`], if any.
+    pub fn jobs(&self) -> Option<&Arc<JobRegistry>> {
+        self.jobs.as_ref()
     }
 
     /// Engine configuration.
     pub fn config(&self) -> &IncusConfig {
         &self.config
+    }
+
+    /// Create a container snapshot via `moco-job`.
+    pub fn snapshot(&self, _name: &str, _label: &str) -> Result<JobReply, IncusError> {
+        Err(IncusError::Job("snapshot not yet implemented".into()))
+    }
+
+    /// Restore a container from a snapshot via `moco-job`.
+    pub fn restore(&self, _name: &str, _snapshot: &str) -> Result<JobReply, IncusError> {
+        Err(IncusError::Job("restore not yet implemented".into()))
+    }
+
+    /// Snapshot, rebuild, health-check, and auto-rollback a container via `moco-job`.
+    pub fn update(&self, _name: &str, _target_sha: Option<&str>) -> Result<JobReply, IncusError> {
+        Err(IncusError::Job("update not yet implemented".into()))
     }
 
     /// Invoke `incus list --format json` and parse container statuses.

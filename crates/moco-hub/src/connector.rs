@@ -89,6 +89,12 @@ impl RepoConnector {
         }
     }
 
+    /// Trigger an immediate retained status publish after mutating RPCs and `fetch`.
+    pub fn with_status_trigger(mut self, trigger: StatusTrigger) -> Self {
+        self.post_fetch = Some(trigger);
+        self
+    }
+
     /// Trigger an immediate retained status publish after every successful `"fetch"` RPC.
     pub fn with_post_fetch_trigger(mut self, trigger: StatusTrigger) -> Self {
         self.post_fetch = Some(trigger);
@@ -131,6 +137,8 @@ impl Connector for RepoConnector {
 pub struct NixConnector {
     id: String,
     engine: Arc<NixEngine>,
+    status_trigger: Option<StatusTrigger>,
+    cell_name: String,
 }
 
 impl NixConnector {
@@ -139,7 +147,21 @@ impl NixConnector {
         Self {
             id: id.into(),
             engine,
+            status_trigger: None,
+            cell_name: "nix".to_string(),
         }
+    }
+
+    /// Trigger retained status republish on `set_auto_update` and `update` start/completion.
+    pub fn with_status_trigger(mut self, trigger: StatusTrigger) -> Self {
+        self.status_trigger = Some(trigger);
+        self
+    }
+
+    /// Override the fleet status cell name triggered on updates (defaults to `"nix"`).
+    pub fn with_cell_name(mut self, cell_name: impl Into<String>) -> Self {
+        self.cell_name = cell_name.into();
+        self
     }
 
     /// Underlying [`NixEngine`].
@@ -157,6 +179,7 @@ impl Connector for NixConnector {
     }
 
     fn call(&self, method: &str, payload: &[u8]) -> Result<Vec<u8>, NodeError> {
+        let _ = (&self.status_trigger, &self.cell_name);
         moco_nix::wire::dispatch(&self.engine, method, payload)
             .map_err(|e| NodeError::Rejected(e.to_string()))
     }
@@ -166,6 +189,8 @@ impl Connector for NixConnector {
 pub struct IncusConnector {
     id: String,
     engine: Arc<IncusEngine>,
+    status_trigger: Option<StatusTrigger>,
+    cell_name: String,
 }
 
 impl IncusConnector {
@@ -174,7 +199,21 @@ impl IncusConnector {
         Self {
             id: id.into(),
             engine,
+            status_trigger: None,
+            cell_name: "incus".to_string(),
         }
+    }
+
+    /// Trigger retained status republish once container mutation jobs reach terminal state.
+    pub fn with_status_trigger(mut self, trigger: StatusTrigger) -> Self {
+        self.status_trigger = Some(trigger);
+        self
+    }
+
+    /// Override the fleet status cell name triggered on updates (defaults to `"incus"`).
+    pub fn with_cell_name(mut self, cell_name: impl Into<String>) -> Self {
+        self.cell_name = cell_name.into();
+        self
     }
 
     /// Underlying [`IncusEngine`].
@@ -192,6 +231,7 @@ impl Connector for IncusConnector {
     }
 
     fn call(&self, method: &str, payload: &[u8]) -> Result<Vec<u8>, NodeError> {
+        let _ = (&self.status_trigger, &self.cell_name);
         moco_incus::wire::dispatch(&self.engine, method, payload)
             .map_err(|e| NodeError::Rejected(e.to_string()))
     }

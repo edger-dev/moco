@@ -1512,6 +1512,7 @@ dependencies = [
  "facet 0.43.2",
  "facet-styx",
  "moco-core",
+ "moco-job",
  "serde_json",
  "tempfile",
 ]
@@ -1550,6 +1551,7 @@ dependencies = [
  "facet 0.43.2",
  "facet-styx",
  "moco-core",
+ "moco-job",
  "tempfile",
 ]
 
@@ -1598,6 +1600,7 @@ dependencies = [
  "facet 0.43.2",
  "facet-styx",
  "moco-core",
+ "moco-job",
  "tempfile",
 ]
 

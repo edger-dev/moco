@@ -1,6 +1,7 @@
 //! Error types for `moco-incus`.
 //!
 //! implements: fed7285e600f2b1f2dc5d3eecc5aed94c2c30271fa59ca0b34232b9081720eaa@fed7285e600f2b1f2dc5d3eecc5aed94c2c30271fa59ca0b34232b9081720eaa
+//! implements: 11ddfa047ae1d944bf72e67523b40dfdb3ac815811286415104e3f34124f944c@11ddfa047ae1d944bf72e67523b40dfdb3ac815811286415104e3f34124f944c
 
 use std::fmt;
 
@@ -19,6 +20,17 @@ pub enum IncusError {
     Io { bin: String, source: std::io::Error },
     /// The JSON payload could not be parsed as `incus list --format json` output.
     Parse { detail: String },
+    /// A mutating operation requires a `moco-job` registry, but none was attached.
+    JobsUnavailable,
+    /// A container name, snapshot label, or target identifier failed strict validation.
+    InvalidName { kind: &'static str, value: String },
+    /// Another mutation job for this container is already active.
+    OperationInProgress {
+        container: String,
+        active_job_id: String,
+    },
+    /// Starting the mutation job in `moco-job` failed.
+    Job(String),
 }
 
 impl fmt::Display for IncusError {
@@ -42,6 +54,24 @@ impl fmt::Display for IncusError {
             IncusError::Parse { detail } => {
                 write!(f, "could not parse incus container list JSON: {detail}")
             }
+            IncusError::JobsUnavailable => {
+                write!(
+                    f,
+                    "incus mutations require a moco-job JobRegistry, but none is attached"
+                )
+            }
+            IncusError::InvalidName { kind, value } => write!(
+                f,
+                "invalid incus {kind} `{value}`: must be non-empty ASCII alphanumeric, '-', '_', or '.' (not starting with '-' or '.')"
+            ),
+            IncusError::OperationInProgress {
+                container,
+                active_job_id,
+            } => write!(
+                f,
+                "refusing incus mutation on `{container}`: job `{active_job_id}` is already active"
+            ),
+            IncusError::Job(detail) => write!(f, "moco-job failed to start incus job: {detail}"),
         }
     }
 }

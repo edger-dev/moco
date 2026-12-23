@@ -1,13 +1,59 @@
-//! Configuration for `moco-nix` with injectable paths for unit testing.
+//! Configuration for `moco-nix` with injectable paths and command templates for unit testing.
 //!
 //! implements: 5da5011c4a641588948428b8324df01b955067a49634ee470748222aeb911422@5da5011c4a641588948428b8324df01b955067a49634ee470748222aeb911422
+//! implements: d3b7c5cd439c7e4144a4bd150dbb56fd24993bcbbbd83a7f3ab7fdf4075bb6dc@d3b7c5cd439c7e4144a4bd150dbb56fd24993bcbbbd83a7f3ab7fdf4075bb6dc
 //! task: 5de81807ed449492944380b7075d8b50c8f146235ae42addfa673bbd66a14189@83d377332b86047ccc561ec9828ed228e8f8904bcb040872f7c43e07a517e461
+//! task: b74b56cd5f3847cbdcd74117416e646289c8701a637d55dddd1cc69a89580fb8@fd7e05fe03c56534dc8eb03f566a78bfea766083fbc709d2f3b2c7df978fb1b6
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::schema::Platform;
 
-/// Injectable filesystem paths and flags for [`crate::NixEngine`].
+/// Injectable `build` and `switch` command templates for [`crate::NixEngine`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NixCommands {
+    pub system_build: Vec<String>,
+    pub system_switch: Vec<String>,
+    pub home_manager_build: Vec<String>,
+    pub home_manager_switch: Vec<String>,
+}
+
+impl NixCommands {
+    /// Sensible default build/switch commands for `platform` and optional `flake_repo`.
+    pub fn defaults_for(platform: Platform, flake_repo: Option<&Path>) -> Self {
+        let flake_arg = flake_repo.map(|p| p.to_string_lossy().into_owned());
+        let with_flake = |base: &[&str]| -> Vec<String> {
+            let mut cmd: Vec<String> = base.iter().map(|s| (*s).to_string()).collect();
+            if let Some(ref flake) = flake_arg {
+                cmd.push("--flake".to_string());
+                cmd.push(flake.clone());
+            }
+            cmd
+        };
+
+        let (system_build, system_switch) = match platform {
+            Platform::NixOS => (
+                with_flake(&["nixos-rebuild", "build"]),
+                with_flake(&["nixos-rebuild", "switch"]),
+            ),
+            Platform::Darwin => (
+                with_flake(&["darwin-rebuild", "build"]),
+                with_flake(&["darwin-rebuild", "switch"]),
+            ),
+            Platform::StandaloneHM => (Vec::new(), Vec::new()),
+        };
+
+        Self {
+            system_build,
+            system_switch,
+            home_manager_build: with_flake(&["home-manager", "build"]),
+            home_manager_switch: with_flake(&["home-manager", "switch"]),
+        }
+    }
+}
+
+/// Injectable filesystem paths, command templates, and flags for [`crate::NixEngine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NixConfig {
     pub platform: Platform,
@@ -15,6 +61,24 @@ pub struct NixConfig {
     pub system_profiles_dir: Option<PathBuf>,
     pub home_manager_profile: Option<PathBuf>,
     pub auto_update: bool,
+    pub flake_repo: Option<PathBuf>,
+    pub proxy_env: BTreeMap<String, String>,
+    pub commands: Option<NixCommands>,
+}
+
+impl Default for NixConfig {
+    fn default() -> Self {
+        Self {
+            platform: Platform::StandaloneHM,
+            current_system: None,
+            system_profiles_dir: None,
+            home_manager_profile: None,
+            auto_update: false,
+            flake_repo: None,
+            proxy_env: BTreeMap::new(),
+            commands: None,
+        }
+    }
 }
 
 impl NixConfig {
@@ -47,6 +111,9 @@ impl NixConfig {
             system_profiles_dir,
             home_manager_profile,
             auto_update: false,
+            flake_repo: None,
+            proxy_env: BTreeMap::new(),
+            commands: None,
         }
     }
 }
