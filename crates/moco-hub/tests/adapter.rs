@@ -830,3 +830,59 @@ async fn sync_via_repo_rpc_streams_via_jobs_connector_and_republishes_retained_s
 
     hub_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn post_job_watcher_exits_promptly_when_publisher_trigger_closes() {
+    let dir = TempDir::new().expect("tempdir");
+    let slow = dir.path().join("slow.sh");
+    std::fs::write(&slow, "#!/bin/sh\nsleep 30\n").expect("write slow script");
+    std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).expect("chmod slow");
+
+    let jobs = Arc::new(JobRegistry::ungoverned().expect("job registry"));
+    let nix_engine = Arc::new(
+        NixEngine::new(NixConfig {
+            platform: Platform::NixOS,
+            commands: Some(moco_nix::NixCommands {
+                system_build: vec![slow.to_string_lossy().into_owned()],
+                system_switch: vec![slow.to_string_lossy().into_owned()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .with_jobs(Arc::clone(&jobs)),
+    );
+
+    let (trigger, trigger_rx) = status_trigger_channel();
+    assert!(!trigger.is_closed());
+    let connector = NixConnector::new("nix-0", nix_engine).with_status_trigger(trigger.clone());
+
+    let req = moco_nix::wire::encode(&moco_nix::UpdateRequest {
+        target_sha: None,
+        scope: moco_nix::UpdateScope::System,
+        dry_build_only: true,
+    })
+    .expect("encode update");
+    let raw = connector.call("update", &req).expect("start slow update");
+    let reply: moco_nix::UpdateReply = moco_nix::wire::decode(&raw).expect("decode reply");
+
+    // Drop the publisher receiver: the watcher must notice `trigger.closed()` and exit
+    // without waiting 30s for the job to finish, releasing its Arc<JobRegistry> clone.
+    drop(trigger_rx);
+    assert!(trigger.is_closed());
+    drop(connector);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while Arc::strong_count(&jobs) > 1 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        Arc::strong_count(&jobs),
+        1,
+        "watcher must exit promptly on trigger close and release its Arc<JobRegistry>"
+    );
+
+    let _ = jobs.kill(
+        &moco_job::JobId::new(reply.job_id),
+        &moco_job::Caller::Console,
+    );
+}

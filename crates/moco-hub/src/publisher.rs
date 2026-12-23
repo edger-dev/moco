@@ -50,6 +50,16 @@ impl StatusTrigger {
     pub fn trigger_cell(&self, cell: impl Into<String>) {
         let _ = self.tx.send(Some(cell.into()));
     }
+
+    /// Returns `true` when the paired [`StatusTriggerRx`] has been dropped.
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    /// Completes when the paired [`StatusTriggerRx`] is dropped.
+    pub async fn closed(&self) {
+        self.tx.closed().await;
+    }
 }
 
 /// Receiving half of a [`StatusTrigger`] channel.

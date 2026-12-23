@@ -13,6 +13,7 @@
 //! task: b74b56cd5f3847cbdcd74117416e646289c8701a637d55dddd1cc69a89580fb8@fd7e05fe03c56534dc8eb03f566a78bfea766083fbc709d2f3b2c7df978fb1b6
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use hub_protocol::{Connector as ConnectorDescriptor, ConnectorKind, NodeError};
 use moco_incus::IncusEngine;
@@ -25,22 +26,62 @@ use crate::publisher::StatusTrigger;
 
 type DispatchFn = dyn Fn(&str, &[u8]) -> Result<Vec<u8>, String> + Send + Sync;
 
-/// Spawn a lightweight watcher waiting for `job_id` to reach a terminal state in `jobs`,
-/// then trigger a retained status republish for `cell_name`.
+const POST_JOB_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Spawn a lightweight watcher polling `job_id` until it reaches a terminal state
+/// in `jobs` (or is no longer found), then trigger a retained status republish for
+/// `cell_name`. Exits immediately without leaking a blocking thread if `trigger`
+/// closes (e.g. publisher/session shutdown).
 fn spawn_post_job_republish(
     jobs: Arc<JobRegistry>,
     job_id: String,
     trigger: StatusTrigger,
     cell_name: String,
 ) {
-    let wait_and_publish = move || {
-        let _ = jobs.wait(&JobId::new(job_id));
-        trigger.trigger_cell(cell_name);
-    };
+    let id = JobId::new(job_id);
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn_blocking(wait_and_publish);
+        handle.spawn(async move {
+            loop {
+                if trigger.is_closed() {
+                    return;
+                }
+                let is_done = {
+                    let jobs = Arc::clone(&jobs);
+                    let id = id.clone();
+                    tokio::task::spawn_blocking(move || match jobs.tail(&id, u64::MAX) {
+                        Ok(tail) => tail.status.is_terminal(),
+                        Err(_) => true,
+                    })
+                    .await
+                    .unwrap_or(true)
+                };
+                if is_done {
+                    trigger.trigger_cell(cell_name);
+                    return;
+                }
+                tokio::select! {
+                    _ = trigger.closed() => return,
+                    _ = tokio::time::sleep(POST_JOB_POLL_INTERVAL) => {}
+                }
+            }
+        });
     } else {
-        std::thread::spawn(wait_and_publish);
+        std::thread::spawn(move || {
+            loop {
+                if trigger.is_closed() {
+                    return;
+                }
+                let is_done = match jobs.tail(&id, u64::MAX) {
+                    Ok(tail) => tail.status.is_terminal(),
+                    Err(_) => true,
+                };
+                if is_done {
+                    trigger.trigger_cell(cell_name);
+                    return;
+                }
+                std::thread::sleep(POST_JOB_POLL_INTERVAL);
+            }
+        });
     }
 }
 
