@@ -14,6 +14,8 @@ workspace = true
 [dependencies]
 moco-core = { workspace = true }
 facet = { workspace = true }
+facet-format = "0.43.2"
+facet-reflect = "0.43.2"
 facet-styx = { workspace = true }
 
 # For `openpty` and for signalling a job's **process group**. Both nix wrappers

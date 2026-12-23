@@ -445,11 +445,294 @@ impl From<JobError> for WireError {
     }
 }
 
-/// Encode a wire value to bytes.
+/// Encode a wire value to compact single-line Styx expression bytes.
+///
+/// Uses a dedicated compact serializer rather than `facet_styx::to_string_compact`
+/// so multi-line strings (such as shell scripts in `StartRequest.argv` or
+/// `JobSummary.argv`) and heavily-escaped strings are ALWAYS encoded as quoted
+/// strings — never as inline heredocs (`<<TEXT\n...\nTEXT`) or raw strings
+/// (`r#"..."#`), which `facet_styx::from_str_expr` fails to round-trip.
 pub fn encode<T: Facet<'static>>(value: &T) -> Result<Vec<u8>, String> {
-    facet_styx::to_string_compact(value)
-        .map(String::into_bytes)
-        .map_err(|e| e.to_string())
+    let mut serializer = CompactWireSerializer::new();
+    facet_format::serialize_root(&mut serializer, facet_reflect::Peek::new(value))
+        .map_err(|e| e.to_string())?;
+    Ok(serializer.finish())
+}
+
+#[derive(Debug)]
+struct WireSerializeError(&'static str);
+
+impl std::fmt::Display for WireSerializeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for WireSerializeError {}
+
+#[derive(Debug, Clone, Copy)]
+enum WireContainer {
+    Struct { first: bool },
+    Seq { first: bool },
+}
+
+/// Compact, always-single-line Styx expression serializer for wire payloads.
+struct CompactWireSerializer {
+    out: Vec<u8>,
+    stack: Vec<WireContainer>,
+    skip_next_before_value: bool,
+    just_wrote_tag: bool,
+    next_variant_is_unit: bool,
+}
+
+impl CompactWireSerializer {
+    fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            stack: Vec::new(),
+            skip_next_before_value: false,
+            just_wrote_tag: false,
+            next_variant_is_unit: false,
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.out
+    }
+
+    fn before_value(&mut self) {
+        if self.skip_next_before_value {
+            self.skip_next_before_value = false;
+            if let Some(WireContainer::Seq { first }) = self.stack.last_mut() {
+                *first = false;
+            }
+            return;
+        }
+        if let Some(WireContainer::Seq { first }) = self.stack.last_mut() {
+            if !*first {
+                self.out.push(b' ');
+            }
+            *first = false;
+        }
+    }
+
+    fn write_scalar_string(&mut self, s: &str) {
+        if can_be_bare_value(s) {
+            self.out.extend_from_slice(s.as_bytes());
+        } else {
+            self.write_quoted_string(s);
+        }
+    }
+
+    fn write_quoted_string(&mut self, s: &str) {
+        self.out.push(b'"');
+        for c in s.chars() {
+            match c {
+                '"' => self.out.extend_from_slice(b"\\\""),
+                '\\' => self.out.extend_from_slice(b"\\\\"),
+                '\n' => self.out.extend_from_slice(b"\\n"),
+                '\r' => self.out.extend_from_slice(b"\\r"),
+                '\t' => self.out.extend_from_slice(b"\\t"),
+                c if c.is_ascii_control() => {
+                    use std::io::Write as _;
+                    let _ = write!(self.out, "\\u{{{:04x}}}", c as u32);
+                }
+                c => {
+                    let mut buf = [0u8; 4];
+                    self.out
+                        .extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+        }
+        self.out.push(b'"');
+    }
+
+    fn write_bytes_hex(&mut self, bytes: &[u8]) {
+        self.out.push(b'"');
+        for &byte in bytes {
+            let hex = |d: u8| if d < 10 { b'0' + d } else { b'a' + (d - 10) };
+            self.out.push(hex(byte >> 4));
+            self.out.push(hex(byte & 0x0f));
+        }
+        self.out.push(b'"');
+    }
+}
+
+fn can_be_bare_key(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with("//")
+        && !s.starts_with("r#")
+        && !s.starts_with("r\"")
+        && !s.starts_with("<<")
+        && !s.chars().any(|c| {
+            matches!(c, '{' | '}' | '(' | ')' | ',' | '"' | '=' | '@')
+                || c.is_whitespace()
+                || c.is_ascii_control()
+        })
+}
+
+fn can_be_bare_value(s: &str) -> bool {
+    can_be_bare_key(s)
+        && !matches!(s, "true" | "false" | "null")
+        && s.parse::<i64>().is_err()
+        && s.parse::<u64>().is_err()
+        && s.parse::<f64>().is_err()
+}
+
+impl facet_format::FormatSerializer for CompactWireSerializer {
+    type Error = WireSerializeError;
+
+    fn begin_struct(&mut self) -> Result<(), Self::Error> {
+        self.just_wrote_tag = false;
+        self.before_value();
+        self.out.push(b'{');
+        self.stack.push(WireContainer::Struct { first: true });
+        Ok(())
+    }
+
+    fn field_key(&mut self, key: &str) -> Result<(), Self::Error> {
+        self.skip_next_before_value = false;
+        self.just_wrote_tag = false;
+        match self.stack.last_mut() {
+            Some(WireContainer::Struct { first }) => {
+                if !*first {
+                    self.out.extend_from_slice(b", ");
+                }
+                *first = false;
+            }
+            _ => return Err(WireSerializeError("field_key called outside of struct")),
+        }
+        if can_be_bare_key(key) {
+            self.out.extend_from_slice(key.as_bytes());
+        } else {
+            self.write_quoted_string(key);
+        }
+        self.out.push(b' ');
+        Ok(())
+    }
+
+    fn end_struct(&mut self) -> Result<(), Self::Error> {
+        self.skip_next_before_value = false;
+        self.just_wrote_tag = false;
+        match self.stack.pop() {
+            Some(WireContainer::Struct { .. }) => {
+                self.out.push(b'}');
+                Ok(())
+            }
+            _ => Err(WireSerializeError(
+                "end_struct called without matching begin_struct",
+            )),
+        }
+    }
+
+    fn begin_seq(&mut self) -> Result<(), Self::Error> {
+        self.just_wrote_tag = false;
+        self.before_value();
+        self.out.push(b'(');
+        self.stack.push(WireContainer::Seq { first: true });
+        Ok(())
+    }
+
+    fn end_seq(&mut self) -> Result<(), Self::Error> {
+        self.skip_next_before_value = false;
+        self.just_wrote_tag = false;
+        match self.stack.pop() {
+            Some(WireContainer::Seq { .. }) => {
+                self.out.push(b')');
+                Ok(())
+            }
+            _ => Err(WireSerializeError(
+                "end_seq called without matching begin_seq",
+            )),
+        }
+    }
+
+    fn scalar(&mut self, scalar: facet_format::ScalarValue<'_>) -> Result<(), Self::Error> {
+        self.just_wrote_tag = false;
+        self.before_value();
+        match scalar {
+            facet_format::ScalarValue::Unit | facet_format::ScalarValue::Null => {
+                self.out.push(b'@');
+            }
+            facet_format::ScalarValue::Bool(v) => {
+                self.out
+                    .extend_from_slice(if v { b"true" } else { b"false" });
+            }
+            facet_format::ScalarValue::Char(c) => {
+                let mut buf = [0u8; 4];
+                self.write_scalar_string(c.encode_utf8(&mut buf));
+            }
+            facet_format::ScalarValue::I64(v) => {
+                self.out.extend_from_slice(v.to_string().as_bytes());
+            }
+            facet_format::ScalarValue::U64(v) => {
+                self.out.extend_from_slice(v.to_string().as_bytes());
+            }
+            facet_format::ScalarValue::I128(v) => {
+                self.out.extend_from_slice(v.to_string().as_bytes());
+            }
+            facet_format::ScalarValue::U128(v) => {
+                self.out.extend_from_slice(v.to_string().as_bytes());
+            }
+            facet_format::ScalarValue::F64(v) => {
+                self.out.extend_from_slice(v.to_string().as_bytes());
+            }
+            facet_format::ScalarValue::Str(s) => {
+                self.write_scalar_string(&s);
+            }
+            facet_format::ScalarValue::Bytes(bytes) => {
+                self.write_bytes_hex(&bytes);
+            }
+        }
+        Ok(())
+    }
+
+    fn serialize_none(&mut self) -> Result<(), Self::Error> {
+        if self.just_wrote_tag {
+            self.just_wrote_tag = false;
+            self.skip_next_before_value = false;
+            return Ok(());
+        }
+        self.before_value();
+        self.out.push(b'@');
+        Ok(())
+    }
+
+    fn variant_metadata(&mut self, variant: &'static facet::Variant) -> Result<(), Self::Error> {
+        self.next_variant_is_unit = variant.data.kind == facet::StructKind::Unit;
+        Ok(())
+    }
+
+    fn write_variant_tag(&mut self, variant_name: &str) -> Result<bool, Self::Error> {
+        self.before_value();
+        self.out.push(b'@');
+        self.out.extend_from_slice(variant_name.as_bytes());
+        if self.next_variant_is_unit {
+            self.next_variant_is_unit = false;
+            self.skip_next_before_value = false;
+            self.just_wrote_tag = false;
+        } else {
+            self.skip_next_before_value = true;
+            self.just_wrote_tag = true;
+        }
+        Ok(true)
+    }
+
+    fn begin_struct_after_tag(&mut self) -> Result<(), Self::Error> {
+        self.skip_next_before_value = false;
+        self.just_wrote_tag = false;
+        self.out.push(b'{');
+        self.stack.push(WireContainer::Struct { first: true });
+        Ok(())
+    }
+
+    fn begin_seq_after_tag(&mut self) -> Result<(), Self::Error> {
+        self.skip_next_before_value = false;
+        self.just_wrote_tag = false;
+        self.out.push(b'(');
+        self.stack.push(WireContainer::Seq { first: true });
+        Ok(())
+    }
 }
 
 /// Decode a wire value from bytes.
@@ -790,3 +1073,152 @@ pub const METHODS: &[&str] = &[
 // an in-process method until there is a caller with the standing to use it.
 //
 // implements: adopt-is-readopt-parameterized
+
+#[cfg(test)]
+#[allow(clippy::expect_used, reason = "unit tests fail fast on wire errors")]
+mod tests {
+    use super::*;
+    use crate::audit::Verdict;
+    use crate::lens::HumanView;
+
+    fn sample_moco_nix_script() -> String {
+        [
+            "set -eu",
+            "echo '==> moco-nix: build: nixos-rebuild build --flake /etc/nixos'",
+            "'nixos-rebuild' 'build' '--flake' '/etc/nixos'",
+            "echo '==> moco-nix: switch: nixos-rebuild switch --flake /etc/nixos'",
+            "'nixos-rebuild' 'switch' '--flake' '/etc/nixos'",
+        ]
+        .join("\n")
+    }
+
+    fn sample_moco_incus_script() -> String {
+        concat!(
+            "set -u\n",
+            "echo '==> moco-incus: snapshot `web-1` -> `pre-update-1700000000`'\n",
+            "'incus' 'snapshot' 'create' 'web-1' 'pre-update-1700000000'\n",
+            "if [ $? -ne 0 ]; then\n",
+            "  echo '==> moco-incus: snapshot failed; aborting'\n",
+            "  exit 1\n",
+            "fi\n",
+            "if ! 'rebuild-script' 'web-1'; then\n",
+            "  echo \"restore \\\"pre-update-1700000000\\\"\"\n",
+            "  'incus' 'snapshot' 'restore' 'web-1' 'pre-update-1700000000'\n",
+            "  exit 1\n",
+            "fi\n",
+        )
+        .to_string()
+    }
+
+    #[test]
+    fn start_request_round_trips_multiline_and_special_scripts() {
+        let scripts = vec![
+            sample_moco_nix_script(),
+            sample_moco_incus_script(),
+            "line1\nline2\nline3".to_string(),
+            "line1\r\nline2\rline3\twith\\backslash and \"double\" and 'single' quotes\n"
+                .to_string(),
+            "<<TEXT\nbody with TEXT and END and HEREDOC and DOC and STR and CONTENT\nTEXT\n"
+                .to_string(),
+            "echo \"a\" \"b\" \"c\" \"d\"".to_string(),
+            "r#\"raw-looking\"# and //comment and true and 42".to_string(),
+        ];
+
+        for script in scripts {
+            let req = StartRequest {
+                argv: vec!["/bin/sh".into(), "-eu".into(), "-c".into(), script.clone()],
+                cwd: "/tmp/work".into(),
+                deadline_ms: 30_000,
+                caller: WireCaller::Session {
+                    cwd: "/tmp/work".into(),
+                },
+                env: vec![EnvVar {
+                    name: "SCRIPT_BODY".into(),
+                    value: script.clone(),
+                }],
+                human_view: HumanView::Logs,
+            };
+
+            let encoded = encode(&req).expect("encode StartRequest");
+            assert!(
+                !encoded.contains(&b'\n'),
+                "compact wire encoding must stay single-line (no heredocs), got: {}",
+                String::from_utf8_lossy(&encoded)
+            );
+            let decoded: StartRequest = decode(&encoded).expect("decode StartRequest");
+            assert_eq!(decoded, req, "round-trip mismatch for script: {script:?}");
+        }
+    }
+
+    #[test]
+    fn list_reply_round_trips_multiline_job_argv() {
+        let reply = ListReply {
+            jobs: vec![
+                JobSummary {
+                    id: "job-nix-1".into(),
+                    status: JobStatus::Running,
+                    scope: Scope::System,
+                    name: String::new(),
+                    port: 0,
+                    external: false,
+                    restarts: 0,
+                    argv: vec![
+                        "/bin/sh".into(),
+                        "-eu".into(),
+                        "-c".into(),
+                        sample_moco_nix_script(),
+                    ],
+                    cwd: "/etc/nixos".into(),
+                    verdict: Verdict::Ungoverned,
+                    phase_s: 12,
+                },
+                JobSummary {
+                    id: "job-incus-2".into(),
+                    status: JobStatus::Done { code: 0 },
+                    scope: Scope::System,
+                    name: "incus-update".into(),
+                    port: 0,
+                    external: false,
+                    restarts: 1,
+                    argv: vec![
+                        "/bin/sh".into(),
+                        "-u".into(),
+                        "-c".into(),
+                        sample_moco_incus_script(),
+                    ],
+                    cwd: "/var/lib/incus".into(),
+                    verdict: Verdict::Ungoverned,
+                    phase_s: 0,
+                },
+                JobSummary {
+                    id: "job-edge-3".into(),
+                    status: JobStatus::Failed {
+                        error: "boom\non\nlines\r\n\"quoted\"\\<<TEXT".into(),
+                    },
+                    scope: Scope::System,
+                    name: String::new(),
+                    port: 0,
+                    external: false,
+                    restarts: 0,
+                    argv: vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        "<<TEXT\nfoo\r\nbar\nTEXT".into(),
+                    ],
+                    cwd: "/tmp".into(),
+                    verdict: Verdict::Ungoverned,
+                    phase_s: 3,
+                },
+            ],
+        };
+
+        let encoded = encode(&reply).expect("encode ListReply");
+        assert!(
+            !encoded.contains(&b'\n'),
+            "compact wire encoding must not emit inline heredocs: {}",
+            String::from_utf8_lossy(&encoded)
+        );
+        let decoded: ListReply = decode(&encoded).expect("decode ListReply");
+        assert_eq!(decoded, reply);
+    }
+}

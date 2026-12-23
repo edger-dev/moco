@@ -1531,6 +1531,8 @@ name = "moco-job"
 version = "0.1.0-dev"
 dependencies = [
  "facet 0.43.2",
+ "facet-format 0.43.2",
+ "facet-reflect 0.43.2",
  "facet-styx",
  "moco-core",
  "nix",
