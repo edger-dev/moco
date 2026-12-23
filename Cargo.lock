@@ -1026,7 +1026,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 [[package]]
 name = "hub"
 version = "0.0.0"
-source = "git+https://github.com/edger-dev/hub?rev=c8d8fba#c8d8fba62bbfd3e638fe36f1d0de001469265474"
+source = "git+https://github.com/edger-dev/hub?rev=786b9ed#786b9edfa6e5c866c15b423170497999b6903a00"
 dependencies = [
  "hub-protocol",
  "rustls",
@@ -1038,7 +1038,7 @@ dependencies = [
 [[package]]
 name = "hub-protocol"
 version = "0.0.0"
-source = "git+https://github.com/edger-dev/hub?rev=c8d8fba#c8d8fba62bbfd3e638fe36f1d0de001469265474"
+source = "git+https://github.com/edger-dev/hub?rev=786b9ed#786b9edfa6e5c866c15b423170497999b6903a00"
 dependencies = [
  "facet 0.50.0-rc.5",
  "ring",
@@ -1645,7 +1645,7 @@ dependencies = [
 [[package]]
 name = "node"
 version = "0.0.0"
-source = "git+https://github.com/edger-dev/hub?rev=c8d8fba#c8d8fba62bbfd3e638fe36f1d0de001469265474"
+source = "git+https://github.com/edger-dev/hub?rev=786b9ed#786b9edfa6e5c866c15b423170497999b6903a00"
 dependencies = [
  "facet 0.50.0-rc.5",
  "facet-json",
