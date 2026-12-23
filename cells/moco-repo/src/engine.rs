@@ -244,14 +244,31 @@ impl RepoEngine {
             None => {
                 let remote =
                     upstream_remote(repo, &self.proxy_env).unwrap_or_else(|| "origin".to_string());
-                format!("{remote}/{}", repo.branch)
+                let candidate = format!("{remote}/{}", repo.branch);
+                if candidate.starts_with('-')
+                    || candidate.chars().any(|c| c.is_whitespace() || c == '\0')
+                {
+                    return Err(RepoError::InvalidTarget {
+                        repo: repo.name.clone(),
+                        target: candidate,
+                        reason: "resolved remote/branch target must not start with '-' or contain whitespace"
+                            .to_string(),
+                    });
+                }
+                candidate
             }
         };
 
         let commit_spec = format!("{target}^{{commit}}");
         let resolved_sha = git_run(
             repo,
-            &["rev-parse", "--verify", "--quiet", &commit_spec],
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &commit_spec,
+            ],
             &self.proxy_env,
         )
         .map_err(|_| RepoError::InvalidTarget {
@@ -292,14 +309,15 @@ impl RepoEngine {
             });
         }
 
-        // Launch `git merge --ff-only <target>` through `moco-job` via `start_vouched`.
+        // Launch `git merge --ff-only <resolved_sha>` through `moco-job` via `start_vouched`,
+        // pinning the merge to the exact validated commit OID to avoid TOCTOU ref drift.
         let argv = vec![
             "git".to_string(),
             "-C".to_string(),
             repo.path.clone(),
             "merge".to_string(),
             "--ff-only".to_string(),
-            target,
+            resolved_sha,
         ];
         let cwd = resolve_job_cwd(jobs, Some(Path::new(&repo.path)));
         let env: Vec<(String, String)> = self
