@@ -6,13 +6,17 @@
 //!
 //! implements: 092da5999ea52111bfd59c17a541748aa3c2b1988960549f25e35c31b950126b@092da5999ea52111bfd59c17a541748aa3c2b1988960549f25e35c31b950126b
 //! implements: 3aa206d0a5ecd433ea159c78d3176934e98adef12bcca380b42ccf2b1ced591b@3aa206d0a5ecd433ea159c78d3176934e98adef12bcca380b42ccf2b1ced591b
+//! implements: d8c719b012145b9b307e8d027ee7dd62c47adcbf2160d6c2cca6691e5bee5132@d8c719b012145b9b307e8d027ee7dd62c47adcbf2160d6c2cca6691e5bee5132
+//! implements: d3b7c5cd439c7e4144a4bd150dbb56fd24993bcbbbd83a7f3ab7fdf4075bb6dc@d3b7c5cd439c7e4144a4bd150dbb56fd24993bcbbbd83a7f3ab7fdf4075bb6dc
+//! implements: 11ddfa047ae1d944bf72e67523b40dfdb3ac815811286415104e3f34124f944c@11ddfa047ae1d944bf72e67523b40dfdb3ac815811286415104e3f34124f944c
 //! task: 5de81807ed449492944380b7075d8b50c8f146235ae42addfa673bbd66a14189@e50aafdc5d0b23830f8aa82cd8ace0d63dca2656c695d82a5d071015fe5be204
+//! task: b74b56cd5f3847cbdcd74117416e646289c8701a637d55dddd1cc69a89580fb8@fd7e05fe03c56534dc8eb03f566a78bfea766083fbc709d2f3b2c7df978fb1b6
 
 use std::sync::Arc;
 
 use hub_protocol::{Connector as ConnectorDescriptor, ConnectorKind, NodeError};
 use moco_incus::IncusEngine;
-use moco_job::JobRegistry;
+use moco_job::{JobId, JobRegistry};
 use moco_nix::NixEngine;
 use moco_repo::RepoEngine;
 use node::connector::Connector;
@@ -20,6 +24,25 @@ use node::connector::Connector;
 use crate::publisher::StatusTrigger;
 
 type DispatchFn = dyn Fn(&str, &[u8]) -> Result<Vec<u8>, String> + Send + Sync;
+
+/// Spawn a lightweight watcher waiting for `job_id` to reach a terminal state in `jobs`,
+/// then trigger a retained status republish for `cell_name`.
+fn spawn_post_job_republish(
+    jobs: Arc<JobRegistry>,
+    job_id: String,
+    trigger: StatusTrigger,
+    cell_name: String,
+) {
+    let wait_and_publish = move || {
+        let _ = jobs.wait(&JobId::new(job_id));
+        trigger.trigger_cell(cell_name);
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(wait_and_publish);
+    } else {
+        std::thread::spawn(wait_and_publish);
+    }
+}
 
 /// Mounts any engine-owned byte-dispatch function as a [`Connector`].
 pub struct ByteDispatchConnector {
@@ -74,7 +97,7 @@ impl Connector for SharedConnector {
 pub struct RepoConnector {
     id: String,
     engine: Arc<RepoEngine>,
-    post_fetch: Option<StatusTrigger>,
+    status_trigger: Option<StatusTrigger>,
     cell_name: String,
 }
 
@@ -84,24 +107,24 @@ impl RepoConnector {
         Self {
             id: id.into(),
             engine,
-            post_fetch: None,
+            status_trigger: None,
             cell_name: "repo".to_string(),
         }
     }
 
-    /// Trigger an immediate retained status publish after mutating RPCs and `fetch`.
+    /// Trigger retained status republish after `fetch`, `set_auto_sync`, and `sync` completion.
     pub fn with_status_trigger(mut self, trigger: StatusTrigger) -> Self {
-        self.post_fetch = Some(trigger);
+        self.status_trigger = Some(trigger);
         self
     }
 
     /// Trigger an immediate retained status publish after every successful `"fetch"` RPC.
     pub fn with_post_fetch_trigger(mut self, trigger: StatusTrigger) -> Self {
-        self.post_fetch = Some(trigger);
+        self.status_trigger = Some(trigger);
         self
     }
 
-    /// Override the fleet status cell name triggered after `"fetch"` (defaults to `"repo"`).
+    /// Override the fleet status cell name triggered on updates (defaults to `"repo"`).
     pub fn with_cell_name(mut self, cell_name: impl Into<String>) -> Self {
         self.cell_name = cell_name.into();
         self
@@ -124,10 +147,25 @@ impl Connector for RepoConnector {
     fn call(&self, method: &str, payload: &[u8]) -> Result<Vec<u8>, NodeError> {
         let reply = moco_repo::wire::dispatch(&self.engine, method, payload)
             .map_err(|e| NodeError::Rejected(e.to_string()))?;
-        if method == "fetch"
-            && let Some(trigger) = &self.post_fetch
-        {
-            trigger.trigger_cell(&self.cell_name);
+        if let Some(trigger) = &self.status_trigger {
+            match method {
+                "fetch" | "set_auto_sync" => {
+                    trigger.trigger_cell(&self.cell_name);
+                }
+                "sync" => {
+                    if let Some(jobs) = self.engine.jobs()
+                        && let Ok(parsed) = moco_repo::wire::decode::<moco_repo::SyncReply>(&reply)
+                    {
+                        spawn_post_job_republish(
+                            Arc::clone(jobs),
+                            parsed.job_id,
+                            trigger.clone(),
+                            self.cell_name.clone(),
+                        );
+                    }
+                }
+                _ => {}
+            }
         }
         Ok(reply)
     }
@@ -179,9 +217,32 @@ impl Connector for NixConnector {
     }
 
     fn call(&self, method: &str, payload: &[u8]) -> Result<Vec<u8>, NodeError> {
-        let _ = (&self.status_trigger, &self.cell_name);
-        moco_nix::wire::dispatch(&self.engine, method, payload)
-            .map_err(|e| NodeError::Rejected(e.to_string()))
+        let reply = moco_nix::wire::dispatch(&self.engine, method, payload)
+            .map_err(|e| NodeError::Rejected(e.to_string()))?;
+        if let Some(trigger) = &self.status_trigger {
+            match method {
+                "set_auto_update" => {
+                    trigger.trigger_cell(&self.cell_name);
+                }
+                "update" => {
+                    // Republish immediately so `active_job_id` appears in `fleet.<node>.nix`,
+                    // then republish again once the update job reaches a terminal state.
+                    trigger.trigger_cell(&self.cell_name);
+                    if let Some(jobs) = self.engine.jobs()
+                        && let Ok(parsed) = moco_nix::wire::decode::<moco_nix::UpdateReply>(&reply)
+                    {
+                        spawn_post_job_republish(
+                            Arc::clone(jobs),
+                            parsed.job_id,
+                            trigger.clone(),
+                            self.cell_name.clone(),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(reply)
     }
 }
 
@@ -231,9 +292,21 @@ impl Connector for IncusConnector {
     }
 
     fn call(&self, method: &str, payload: &[u8]) -> Result<Vec<u8>, NodeError> {
-        let _ = (&self.status_trigger, &self.cell_name);
-        moco_incus::wire::dispatch(&self.engine, method, payload)
-            .map_err(|e| NodeError::Rejected(e.to_string()))
+        let reply = moco_incus::wire::dispatch(&self.engine, method, payload)
+            .map_err(|e| NodeError::Rejected(e.to_string()))?;
+        if matches!(method, "snapshot" | "restore" | "update")
+            && let Some(trigger) = &self.status_trigger
+            && let Some(jobs) = self.engine.jobs()
+            && let Ok(parsed) = moco_incus::wire::decode::<moco_incus::JobReply>(&reply)
+        {
+            spawn_post_job_republish(
+                Arc::clone(jobs),
+                parsed.job_id,
+                trigger.clone(),
+                self.cell_name.clone(),
+            );
+        }
+        Ok(reply)
     }
 }
 

@@ -66,7 +66,7 @@ pub struct IncusFileConfig {
 /// Optional `job` section in a `moco-node` Styx config file.
 #[derive(Facet, Debug, Clone, PartialEq, Eq)]
 pub struct JobFileConfig {
-    #[facet(default)]
+    #[facet(default = true)]
     pub enabled: bool,
     #[facet(default = default_job_connector_id())]
     pub connector_id: String,
@@ -250,6 +250,8 @@ impl DaemonConfig {
             },
         };
 
+        let proxy_env = file.proxy_env;
+
         let repos = file
             .repos
             .into_iter()
@@ -262,7 +264,11 @@ impl DaemonConfig {
             .collect();
 
         let nix = match file.nix {
-            None => Some(NixConfig::detect()),
+            None => {
+                let mut resolved = NixConfig::detect();
+                resolved.proxy_env = proxy_env.clone();
+                Some(resolved)
+            }
             Some(n) if !n.enabled => None,
             Some(n) => {
                 let mut resolved = NixConfig::detect();
@@ -278,7 +284,11 @@ impl DaemonConfig {
                 if let Some(hm) = n.home_manager_profile {
                     resolved.home_manager_profile = Some(PathBuf::from(hm));
                 }
+                if let Some(flake) = n.flake_repo {
+                    resolved.flake_repo = Some(PathBuf::from(flake));
+                }
                 resolved.auto_update = n.auto_update;
+                resolved.proxy_env = proxy_env.clone();
                 Some(resolved)
             }
         };
@@ -287,12 +297,18 @@ impl DaemonConfig {
             Some(i) if i.enabled => Some(IncusConfig {
                 self_node_ids: i.self_node_ids,
                 incus_bin: i.incus_bin.map(PathBuf::from),
+                proxy_env: proxy_env.clone(),
                 ..Default::default()
             }),
             _ => None,
         };
 
-        let job = file.job.filter(|j| j.enabled);
+        let job = file.job.filter(|j| j.enabled).map(|mut j| {
+            if j.state_dir.is_none() {
+                j.state_dir = default_job_state_dir(&env).map(|p| p.to_string_lossy().into_owned());
+            }
+            j
+        });
 
         Ok(Self {
             node_id,
@@ -301,7 +317,7 @@ impl DaemonConfig {
             auth_token,
             private_key_file,
             status_interval: Duration::from_secs(status_interval_secs),
-            proxy_env: BTreeMap::new(),
+            proxy_env,
             repos,
             nix,
             incus,
@@ -331,4 +347,16 @@ fn hostname_fallback() -> String {
         .filter(|s| !s.is_empty())
         .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "moco-node".to_string())
+}
+
+fn default_job_state_dir(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    env("XDG_STATE_HOME")
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env("HOME")
+                .filter(|v| !v.trim().is_empty())
+                .map(|h| PathBuf::from(h).join(".local/state"))
+        })
+        .map(|state| state.join("moco-node").join("jobs"))
 }
