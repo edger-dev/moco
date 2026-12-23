@@ -11,12 +11,12 @@ use std::sync::Arc;
 use moco_core::{Cell, Func};
 use moco_job::{JobId, JobRegistry, JobStatus};
 use moco_nix::wire::{
-    self, SetAutoUpdateReply, SetAutoUpdateRequest, StatusReply, StatusRequest, UpdateReply,
-    UpdateRequest, UpdateScope, WireError,
+    self, ConfirmReply, ConfirmRequest, SetAutoUpdateReply, SetAutoUpdateRequest, StatusReply,
+    StatusRequest, UpdateReply, UpdateRequest, UpdateScope, WireError,
 };
 use moco_nix::{
-    NixCell, NixCommands, NixConfig, NixEngine, NixError, Platform, SetAutoUpdateFunc, StatusNix,
-    UpdateFunc,
+    ConfirmFunc, NixCell, NixCommands, NixConfig, NixEngine, NixError, Platform, SetAutoUpdateFunc,
+    StatusNix, UpdateFunc,
 };
 use tempfile::TempDir;
 
@@ -25,8 +25,12 @@ fn cell_and_func_specs_match_contract() {
     assert_eq!(NixCell::SPEC.name, "nix");
     assert_eq!(StatusNix::SPEC.name, "status");
     assert_eq!(UpdateFunc::SPEC.name, "update");
+    assert_eq!(ConfirmFunc::SPEC.name, "confirm");
     assert_eq!(SetAutoUpdateFunc::SPEC.name, "set_auto_update");
-    assert_eq!(wire::METHODS, &["status", "update", "set_auto_update"]);
+    assert_eq!(
+        wire::METHODS,
+        &["status", "update", "confirm", "set_auto_update"]
+    );
 }
 
 #[test]
@@ -262,6 +266,7 @@ fn update_dry_build_only_runs_build_and_never_runs_switch() {
             target_sha: None,
             scope: UpdateScope::System,
             dry_build_only: true,
+            rollback_timeout_secs: None,
         })
         .expect("dry build starts");
     let outcome = jobs
@@ -306,6 +311,7 @@ fn update_build_failure_never_runs_switch() {
             target_sha: None,
             scope: UpdateScope::System,
             dry_build_only: false,
+            rollback_timeout_secs: None,
         })
         .expect("update job starts");
     let outcome = jobs
@@ -346,6 +352,7 @@ fn update_happy_path_runs_build_before_switch_for_both_scopes() {
             system_switch: vec![sys_switch],
             home_manager_build: vec![hm_build],
             home_manager_switch: vec![hm_switch],
+            ..Default::default()
         }),
         ..Default::default()
     })
@@ -355,6 +362,7 @@ fn update_happy_path_runs_build_before_switch_for_both_scopes() {
         target_sha: None,
         scope: UpdateScope::Both,
         dry_build_only: false,
+        rollback_timeout_secs: None,
     })
     .expect("encode update request");
     let raw = wire::dispatch(&engine, "update", &req).expect("dispatch update");
@@ -402,6 +410,7 @@ fn update_validates_clean_flake_repo_and_target_sha() {
             target_sha: Some(head_sha.clone()),
             scope: UpdateScope::System,
             dry_build_only: true,
+            rollback_timeout_secs: None,
         })
         .expect_err("dirty flake repo must be refused");
     assert!(
@@ -416,6 +425,7 @@ fn update_validates_clean_flake_repo_and_target_sha() {
             target_sha: Some("0000000000000000000000000000000000000000".into()),
             scope: UpdateScope::System,
             dry_build_only: true,
+            rollback_timeout_secs: None,
         })
         .expect_err("mismatched target_sha must be refused");
     assert!(
@@ -429,6 +439,7 @@ fn update_validates_clean_flake_repo_and_target_sha() {
             target_sha: Some(head_sha),
             scope: UpdateScope::System,
             dry_build_only: true,
+            rollback_timeout_secs: None,
         })
         .expect("matching target_sha succeeds");
     let outcome = jobs
@@ -460,6 +471,7 @@ fn update_tracks_active_job_id_and_enforces_single_flight() {
             target_sha: None,
             scope: UpdateScope::System,
             dry_build_only: true,
+            rollback_timeout_secs: None,
         })
         .expect("start slow update");
 
@@ -473,6 +485,7 @@ fn update_tracks_active_job_id_and_enforces_single_flight() {
             target_sha: None,
             scope: UpdateScope::System,
             dry_build_only: true,
+            rollback_timeout_secs: None,
         })
         .expect_err("concurrent update must be refused");
     assert!(
@@ -504,4 +517,429 @@ fn set_auto_update_toggles_runtime_flag_and_round_trips_over_wire() {
     let disabled = engine.set_auto_update(false);
     assert!(!disabled.auto_update);
     assert!(!engine.status().auto_update);
+}
+
+#[test]
+fn tier2_update_arms_rollback_runs_test_redacts_token_and_confirms() {
+    let dir = TempDir::new().expect("tempdir");
+    let log = dir.path().join("events.log");
+    let sys_profiles = dir.path().join("profiles");
+    std::fs::create_dir_all(&sys_profiles).expect("mkdir profiles");
+
+    let prev_store =
+        "/nix/store/11111111111111111111111111111111-nixos-system-prev-27.05.20261201.aaaaaaa";
+    let current_system = dir.path().join("current-system");
+    symlink(prev_store, &current_system).expect("symlink current-system");
+    symlink(prev_store, sys_profiles.join("system-35-link")).expect("symlink 35");
+
+    let build_sh = write_script(
+        &dir.path().join("build.sh"),
+        &format!("#!/bin/sh\necho build >> '{}'\n", log.display()),
+    );
+    let switch_sh = write_script(
+        &dir.path().join("switch.sh"),
+        &format!("#!/bin/sh\necho switch >> '{}'\n", log.display()),
+    );
+    let arm_sh = write_script(
+        &dir.path().join("arm.sh"),
+        &format!("#!/bin/sh\necho \"arm $1 $2 $3\" >> '{}'\n", log.display()),
+    );
+    let test_sh = write_script(
+        &dir.path().join("test.sh"),
+        &format!("#!/bin/sh\necho test >> '{}'\n", log.display()),
+    );
+    let cancel_sh = write_script(
+        &dir.path().join("cancel.sh"),
+        &format!("#!/bin/sh\necho \"cancel $1\" >> '{}'\n", log.display()),
+    );
+    let boot_sh = write_script(
+        &dir.path().join("boot.sh"),
+        &format!("#!/bin/sh\necho boot >> '{}'\n", log.display()),
+    );
+
+    let jobs = Arc::new(JobRegistry::ungoverned().expect("job registry"));
+    let engine = NixEngine::new(NixConfig {
+        platform: Platform::NixOS,
+        current_system: Some(current_system),
+        system_profiles_dir: Some(sys_profiles),
+        require_external_confirm: true,
+        commands: Some(NixCommands {
+            system_build: vec![build_sh],
+            system_switch: vec![switch_sh],
+            test_cmd: vec![test_sh],
+            boot_cmd: vec![boot_sh],
+            arm_rollback_cmd: vec![
+                arm_sh,
+                "{timer_unit}".into(),
+                "{timeout_secs}".into(),
+                "{previous_system}".into(),
+            ],
+            cancel_rollback_cmd: vec![cancel_sh, "{timer_unit}".into()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .with_jobs(Arc::clone(&jobs));
+
+    let req = wire::encode(&UpdateRequest {
+        target_sha: None,
+        scope: UpdateScope::System,
+        dry_build_only: false,
+        rollback_timeout_secs: Some(60),
+    })
+    .expect("encode tier2 update");
+    let raw = wire::dispatch(&engine, "update", &req).expect("dispatch tier2 update");
+    let reply: UpdateReply = wire::decode(&raw).expect("decode tier2 update reply");
+    let token = reply
+        .confirm_token
+        .clone()
+        .expect("tier 2 update must return confirm_token directly to caller");
+    assert!(!token.is_empty(), "confirm_token must be non-empty");
+
+    let outcome = jobs
+        .wait(&JobId::new(&reply.job_id))
+        .expect("wait tier 2 update");
+    assert_eq!(outcome.status, JobStatus::Done { code: 0 });
+
+    // Status over wire exposes pending_rollback and NEVER leaks confirm_token.
+    let raw_status = wire::dispatch(&engine, "status", b"{}").expect("dispatch status");
+    let raw_status_str = String::from_utf8_lossy(&raw_status);
+    assert!(
+        !raw_status_str.contains(&token),
+        "confirm_token MUST NEVER appear in serialized NixStatus: {raw_status_str}"
+    );
+    let status: StatusReply = wire::decode(&raw_status).expect("decode status");
+    let pending = status
+        .pending_rollback
+        .expect("pending_rollback must be set after Tier 2 activation");
+    assert_eq!(pending.previous_system, prev_store);
+    assert!(pending.require_external_confirm);
+    assert!(pending.deadline_unix_secs > 0);
+    assert!(!pending.timer_unit.is_empty());
+
+    // `take_auto_confirm_token` returns None when require_external_confirm=true.
+    assert!(
+        engine.take_auto_confirm_token().is_none(),
+        "critical host must never hand out auto-confirm token"
+    );
+
+    // Exact execution sequence before confirm: build -> arm -> test (NEVER switch or boot).
+    let before_confirm = std::fs::read_to_string(&log).expect("read events log");
+    assert_eq!(
+        before_confirm.lines().collect::<Vec<_>>(),
+        vec![
+            "build".to_string(),
+            format!("arm {} 60 {}", pending.timer_unit, prev_store),
+            "test".to_string(),
+        ]
+    );
+
+    // Concurrent update while rollback is pending is refused.
+    let pending_err = engine
+        .update(UpdateRequest {
+            target_sha: None,
+            scope: UpdateScope::System,
+            dry_build_only: false,
+            rollback_timeout_secs: Some(60),
+        })
+        .expect_err("cannot start another update while rollback confirmation is pending");
+    assert!(
+        matches!(pending_err, NixError::RollbackPending { .. }),
+        "expected RollbackPending, got {pending_err:?}"
+    );
+
+    // Wrong confirm token fails and leaves timer armed and boot uncalled.
+    let bad_confirm = wire::encode(&ConfirmRequest {
+        token: "wrong-token".into(),
+    })
+    .expect("encode bad confirm");
+    let bad_err = wire::dispatch(&engine, "confirm", &bad_confirm)
+        .expect_err("wrong confirm token must be refused");
+    assert!(
+        matches!(bad_err, WireError::Nix(NixError::InvalidConfirmToken)),
+        "expected InvalidConfirmToken, got {bad_err:?}"
+    );
+    assert!(engine.status().pending_rollback.is_some());
+    let still_before = std::fs::read_to_string(&log).expect("read log after bad confirm");
+    assert_eq!(still_before, before_confirm);
+
+    // Valid confirm token cancels timer, runs boot, and clears pending_rollback.
+    let good_confirm = wire::encode(&ConfirmRequest { token }).expect("encode good confirm");
+    let raw_confirm =
+        wire::dispatch(&engine, "confirm", &good_confirm).expect("dispatch valid confirm");
+    let confirmed: ConfirmReply = wire::decode(&raw_confirm).expect("decode confirm reply");
+    assert!(confirmed.pending_rollback.is_none());
+    assert!(engine.status().pending_rollback.is_none());
+
+    let after_confirm = std::fs::read_to_string(&log).expect("read log after valid confirm");
+    assert_eq!(
+        after_confirm.lines().collect::<Vec<_>>(),
+        vec![
+            "build".to_string(),
+            format!("arm {} 60 {}", pending.timer_unit, prev_store),
+            "test".to_string(),
+            format!("cancel {}", pending.timer_unit),
+            "boot".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn tier2_build_failure_never_arms_timer_or_runs_test_or_boot() {
+    let dir = TempDir::new().expect("tempdir");
+    let log = dir.path().join("events.log");
+    let prev_store =
+        "/nix/store/22222222222222222222222222222222-nixos-system-prev-27.05.20261201.bbbbbbb";
+    let current_system = dir.path().join("current-system");
+    symlink(prev_store, &current_system).expect("symlink current-system");
+
+    let build_sh = write_script(
+        &dir.path().join("build-fail.sh"),
+        &format!(
+            "#!/bin/sh\necho build-fail >> '{}'\nexit 42\n",
+            log.display()
+        ),
+    );
+    let arm_sh = write_script(
+        &dir.path().join("arm.sh"),
+        &format!("#!/bin/sh\necho arm >> '{}'\n", log.display()),
+    );
+    let test_sh = write_script(
+        &dir.path().join("test.sh"),
+        &format!("#!/bin/sh\necho test >> '{}'\n", log.display()),
+    );
+    let cancel_sh = write_script(
+        &dir.path().join("cancel.sh"),
+        &format!("#!/bin/sh\necho cancel >> '{}'\n", log.display()),
+    );
+    let boot_sh = write_script(
+        &dir.path().join("boot.sh"),
+        &format!("#!/bin/sh\necho boot >> '{}'\n", log.display()),
+    );
+
+    let jobs = Arc::new(JobRegistry::ungoverned().expect("job registry"));
+    let engine = NixEngine::new(NixConfig {
+        platform: Platform::NixOS,
+        current_system: Some(current_system),
+        default_rollback_timeout_secs: Some(60),
+        commands: Some(NixCommands {
+            system_build: vec![build_sh],
+            test_cmd: vec![test_sh],
+            boot_cmd: vec![boot_sh],
+            arm_rollback_cmd: vec![arm_sh],
+            cancel_rollback_cmd: vec![cancel_sh],
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .with_jobs(Arc::clone(&jobs));
+
+    let reply = engine
+        .update(UpdateRequest {
+            target_sha: None,
+            scope: UpdateScope::System,
+            dry_build_only: false,
+            rollback_timeout_secs: None,
+        })
+        .expect("tier 2 job starts");
+    assert!(reply.confirm_token.is_some());
+
+    let outcome = jobs
+        .wait(&JobId::new(&reply.job_id))
+        .expect("wait failed tier2 build");
+    assert_eq!(outcome.status, JobStatus::Done { code: 42 });
+
+    let recorded = std::fs::read_to_string(&log).expect("read events log");
+    assert_eq!(recorded.lines().collect::<Vec<_>>(), vec!["build-fail"]);
+    assert!(engine.status().pending_rollback.is_none());
+    assert!(engine.take_auto_confirm_token().is_none());
+}
+
+#[test]
+fn tier2_dry_build_only_never_arms_timer_or_runs_test_or_boot() {
+    let dir = TempDir::new().expect("tempdir");
+    let log = dir.path().join("events.log");
+    let prev_store =
+        "/nix/store/33333333333333333333333333333333-nixos-system-prev-27.05.20261201.ccccccc";
+    let current_system = dir.path().join("current-system");
+    symlink(prev_store, &current_system).expect("symlink current-system");
+
+    let build_sh = write_script(
+        &dir.path().join("build.sh"),
+        &format!("#!/bin/sh\necho build >> '{}'\n", log.display()),
+    );
+    let arm_sh = write_script(
+        &dir.path().join("arm.sh"),
+        &format!("#!/bin/sh\necho arm >> '{}'\n", log.display()),
+    );
+    let test_sh = write_script(
+        &dir.path().join("test.sh"),
+        &format!("#!/bin/sh\necho test >> '{}'\n", log.display()),
+    );
+    let cancel_sh = write_script(
+        &dir.path().join("cancel.sh"),
+        &format!("#!/bin/sh\necho cancel >> '{}'\n", log.display()),
+    );
+    let boot_sh = write_script(
+        &dir.path().join("boot.sh"),
+        &format!("#!/bin/sh\necho boot >> '{}'\n", log.display()),
+    );
+
+    let jobs = Arc::new(JobRegistry::ungoverned().expect("job registry"));
+    let engine = NixEngine::new(NixConfig {
+        platform: Platform::NixOS,
+        current_system: Some(current_system),
+        default_rollback_timeout_secs: Some(60),
+        commands: Some(NixCommands {
+            system_build: vec![build_sh],
+            test_cmd: vec![test_sh],
+            boot_cmd: vec![boot_sh],
+            arm_rollback_cmd: vec![arm_sh],
+            cancel_rollback_cmd: vec![cancel_sh],
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .with_jobs(Arc::clone(&jobs));
+
+    let reply = engine
+        .update(UpdateRequest {
+            target_sha: None,
+            scope: UpdateScope::System,
+            dry_build_only: true,
+            rollback_timeout_secs: Some(60),
+        })
+        .expect("dry build with tier2 config starts");
+    assert!(
+        reply.confirm_token.is_none(),
+        "dry_build_only must not return confirm_token"
+    );
+
+    let outcome = jobs
+        .wait(&JobId::new(&reply.job_id))
+        .expect("wait dry build");
+    assert_eq!(outcome.status, JobStatus::Done { code: 0 });
+
+    let recorded = std::fs::read_to_string(&log).expect("read events log");
+    assert_eq!(recorded.lines().collect::<Vec<_>>(), vec!["build"]);
+    assert!(engine.status().pending_rollback.is_none());
+}
+
+#[test]
+fn tier2_test_failure_cancels_timer_and_clears_pending_rollback() {
+    let dir = TempDir::new().expect("tempdir");
+    let log = dir.path().join("events.log");
+    let prev_store =
+        "/nix/store/44444444444444444444444444444444-nixos-system-prev-27.05.20261201.ddddddd";
+    let current_system = dir.path().join("current-system");
+    symlink(prev_store, &current_system).expect("symlink current-system");
+
+    let build_sh = write_script(
+        &dir.path().join("build.sh"),
+        &format!("#!/bin/sh\necho build >> '{}'\n", log.display()),
+    );
+    let arm_sh = write_script(
+        &dir.path().join("arm.sh"),
+        &format!("#!/bin/sh\necho arm >> '{}'\n", log.display()),
+    );
+    let test_fail_sh = write_script(
+        &dir.path().join("test-fail.sh"),
+        &format!("#!/bin/sh\necho test-fail >> '{}'\nexit 7\n", log.display()),
+    );
+    let cancel_sh = write_script(
+        &dir.path().join("cancel.sh"),
+        &format!("#!/bin/sh\necho cancel >> '{}'\n", log.display()),
+    );
+    let boot_sh = write_script(
+        &dir.path().join("boot.sh"),
+        &format!("#!/bin/sh\necho boot >> '{}'\n", log.display()),
+    );
+
+    let jobs = Arc::new(JobRegistry::ungoverned().expect("job registry"));
+    let engine = NixEngine::new(NixConfig {
+        platform: Platform::NixOS,
+        current_system: Some(current_system),
+        commands: Some(NixCommands {
+            system_build: vec![build_sh],
+            test_cmd: vec![test_fail_sh],
+            boot_cmd: vec![boot_sh],
+            arm_rollback_cmd: vec![arm_sh],
+            cancel_rollback_cmd: vec![cancel_sh],
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .with_jobs(Arc::clone(&jobs));
+
+    let reply = engine
+        .update(UpdateRequest {
+            target_sha: None,
+            scope: UpdateScope::System,
+            dry_build_only: false,
+            rollback_timeout_secs: Some(60),
+        })
+        .expect("tier 2 job starts");
+
+    let outcome = jobs
+        .wait(&JobId::new(&reply.job_id))
+        .expect("wait failed test");
+    assert!(matches!(outcome.status, JobStatus::Done { code } if code != 0));
+
+    let recorded = std::fs::read_to_string(&log).expect("read events log");
+    assert_eq!(
+        recorded.lines().collect::<Vec<_>>(),
+        vec!["build", "arm", "test-fail", "cancel"]
+    );
+    assert!(engine.status().pending_rollback.is_none());
+}
+
+#[test]
+fn tier2_rejects_zero_timeout_and_missing_previous_system() {
+    let dir = TempDir::new().expect("tempdir");
+    let noop = write_script(&dir.path().join("noop.sh"), "#!/bin/sh\nexit 0\n");
+    let jobs = Arc::new(JobRegistry::ungoverned().expect("job registry"));
+
+    let engine = NixEngine::new(NixConfig {
+        platform: Platform::NixOS,
+        current_system: Some(dir.path().join("missing-current-system")),
+        commands: Some(NixCommands {
+            system_build: vec![noop.clone()],
+            test_cmd: vec![noop.clone()],
+            boot_cmd: vec![noop.clone()],
+            arm_rollback_cmd: vec![noop.clone()],
+            cancel_rollback_cmd: vec![noop],
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .with_jobs(Arc::clone(&jobs));
+
+    let zero_err = engine
+        .update(UpdateRequest {
+            target_sha: None,
+            scope: UpdateScope::System,
+            dry_build_only: false,
+            rollback_timeout_secs: Some(0),
+        })
+        .expect_err("zero rollback timeout must be refused");
+    assert!(
+        matches!(
+            zero_err,
+            NixError::RollbackTimeoutInvalid { timeout_secs: 0 }
+        ),
+        "expected RollbackTimeoutInvalid, got {zero_err:?}"
+    );
+
+    let missing_prev_err = engine
+        .update(UpdateRequest {
+            target_sha: None,
+            scope: UpdateScope::System,
+            dry_build_only: false,
+            rollback_timeout_secs: Some(60),
+        })
+        .expect_err("missing current-system must be refused for Tier 2");
+    assert!(
+        matches!(missing_prev_err, NixError::MissingPreviousSystem { .. }),
+        "expected MissingPreviousSystem, got {missing_prev_err:?}"
+    );
 }

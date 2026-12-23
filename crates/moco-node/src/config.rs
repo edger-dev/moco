@@ -54,6 +54,10 @@ pub struct NixFileConfig {
     pub flake_repo: Option<String>,
     #[facet(default)]
     pub auto_update: bool,
+    #[facet(default, skip_serializing_if = Option::is_none)]
+    pub require_external_confirm: Option<bool>,
+    #[facet(default, skip_serializing_if = Option::is_none)]
+    pub rollback_timeout_secs: Option<u64>,
 }
 
 /// Optional `incus` section in a `moco-node` Styx config file.

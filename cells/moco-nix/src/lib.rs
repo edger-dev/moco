@@ -14,8 +14,11 @@ pub mod wire;
 pub use config::{NixCommands, NixConfig};
 pub use engine::NixEngine;
 pub use error::NixError;
-pub use schema::{GenInfo, NixStatus, Platform, UpdateReply, UpdateRequest, UpdateScope};
-pub use wire::{METHODS, WireError, dispatch};
+pub use schema::{
+    ConfirmRequest, GenInfo, NixStatus, PendingRollbackInfo, Platform, UpdateReply, UpdateRequest,
+    UpdateScope,
+};
+pub use wire::{ConfirmReply, METHODS, WireError, dispatch};
 
 use moco_core::{Cell, CellSpec, Func, FuncSpec};
 
@@ -51,6 +54,18 @@ impl Func for UpdateFunc {
         name: "update",
         title: "Update Nix",
         description: "Run build-before-switch NixOS, Darwin, or Home Manager update via moco-job",
+    };
+}
+
+/// Confirm a pending Tier 2 rollback update, cancelling the rollback timer
+/// and finalizing the bootloader.
+pub struct ConfirmFunc;
+
+impl Func for ConfirmFunc {
+    const SPEC: &'static FuncSpec = &FuncSpec {
+        name: "confirm",
+        title: "Confirm Nix Update",
+        description: "Cancel pending Tier 2 rollback timer and finalize bootloader",
     };
 }
 

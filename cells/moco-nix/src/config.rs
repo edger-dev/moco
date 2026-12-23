@@ -10,17 +10,27 @@ use std::path::{Path, PathBuf};
 
 use crate::schema::Platform;
 
-/// Injectable `build` and `switch` command templates for [`crate::NixEngine`].
+/// Injectable `build`, `switch`, and Tier 2 rollback command templates for [`crate::NixEngine`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NixCommands {
     pub system_build: Vec<String>,
     pub system_switch: Vec<String>,
     pub home_manager_build: Vec<String>,
     pub home_manager_switch: Vec<String>,
+    /// Tier 2 activation command leaving bootloader untouched (NixOS default: `nixos-rebuild test`).
+    pub test_cmd: Vec<String>,
+    /// Tier 2 finalization command updating bootloader after confirmation (NixOS default: `nixos-rebuild boot`).
+    pub boot_cmd: Vec<String>,
+    /// Tier 2 out-of-cgroup rollback timer arming command.
+    /// Supports `{timer_unit}`, `{timeout_secs}`, and `{previous_system}` placeholders.
+    pub arm_rollback_cmd: Vec<String>,
+    /// Tier 2 rollback timer cancellation command.
+    /// Supports `{timer_unit}` placeholder.
+    pub cancel_rollback_cmd: Vec<String>,
 }
 
 impl NixCommands {
-    /// Sensible default build/switch commands for `platform` and optional `flake_repo`.
+    /// Sensible default build/switch/rollback commands for `platform` and optional `flake_repo`.
     pub fn defaults_for(platform: Platform, flake_repo: Option<&Path>) -> Self {
         let flake_arg = flake_repo.map(|p| p.to_string_lossy().into_owned());
         let with_flake = |base: &[&str]| -> Vec<String> {
@@ -32,16 +42,49 @@ impl NixCommands {
             cmd
         };
 
-        let (system_build, system_switch) = match platform {
+        let (
+            system_build,
+            system_switch,
+            test_cmd,
+            boot_cmd,
+            arm_rollback_cmd,
+            cancel_rollback_cmd,
+        ) = match platform {
             Platform::NixOS => (
                 with_flake(&["nixos-rebuild", "build"]),
                 with_flake(&["nixos-rebuild", "switch"]),
+                with_flake(&["nixos-rebuild", "test"]),
+                with_flake(&["nixos-rebuild", "boot"]),
+                vec![
+                    "systemd-run".to_string(),
+                    "--unit".to_string(),
+                    "{timer_unit}".to_string(),
+                    "--on-active={timeout_secs}s".to_string(),
+                    "{previous_system}/bin/switch-to-configuration".to_string(),
+                    "switch".to_string(),
+                ],
+                vec![
+                    "systemctl".to_string(),
+                    "stop".to_string(),
+                    "{timer_unit}".to_string(),
+                ],
             ),
             Platform::Darwin => (
                 with_flake(&["darwin-rebuild", "build"]),
                 with_flake(&["darwin-rebuild", "switch"]),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
             ),
-            Platform::StandaloneHM => (Vec::new(), Vec::new()),
+            Platform::StandaloneHM => (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
         };
 
         Self {
@@ -49,6 +92,10 @@ impl NixCommands {
             system_switch,
             home_manager_build: with_flake(&["home-manager", "build"]),
             home_manager_switch: with_flake(&["home-manager", "switch"]),
+            test_cmd,
+            boot_cmd,
+            arm_rollback_cmd,
+            cancel_rollback_cmd,
         }
     }
 }
@@ -64,6 +111,8 @@ pub struct NixConfig {
     pub flake_repo: Option<PathBuf>,
     pub proxy_env: BTreeMap<String, String>,
     pub commands: Option<NixCommands>,
+    pub require_external_confirm: bool,
+    pub default_rollback_timeout_secs: Option<u64>,
 }
 
 impl Default for NixConfig {
@@ -77,6 +126,8 @@ impl Default for NixConfig {
             flake_repo: None,
             proxy_env: BTreeMap::new(),
             commands: None,
+            require_external_confirm: false,
+            default_rollback_timeout_secs: None,
         }
     }
 }
@@ -114,6 +165,8 @@ impl NixConfig {
             flake_repo: None,
             proxy_env: BTreeMap::new(),
             commands: None,
+            require_external_confirm: false,
+            default_rollback_timeout_secs: None,
         }
     }
 }

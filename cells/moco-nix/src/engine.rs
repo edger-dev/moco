@@ -102,7 +102,20 @@ impl NixEngine {
             home_manager,
             auto_update: self.auto_update.load(Ordering::SeqCst),
             active_job_id: self.current_active_job_id(),
+            pending_rollback: None,
         }
+    }
+
+    /// In-process helper returning the auto-confirm token when a Tier 2 update
+    /// succeeded on a normal (`!require_external_confirm`) node. Never exposed on the wire.
+    pub fn take_auto_confirm_token(&self) -> Option<String> {
+        None
+    }
+
+    /// Confirm a pending Tier 2 rollback update by validating `token`, cancelling
+    /// the rollback timer, and running `boot`.
+    pub fn confirm(&self, _token: &str) -> Result<NixStatus, NixError> {
+        Err(NixError::NoPendingRollback)
     }
 
     /// Toggle runtime `auto_update` and return refreshed [`NixStatus`].
@@ -177,7 +190,10 @@ impl NixEngine {
             .map_err(|e| NixError::Job(e.to_string()))?;
 
         *slot = Some(job_id.clone());
-        Ok(UpdateReply { job_id: job_id.0 })
+        Ok(UpdateReply {
+            job_id: job_id.0,
+            confirm_token: None,
+        })
     }
 }
 

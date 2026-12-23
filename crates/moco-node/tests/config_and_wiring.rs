@@ -278,3 +278,54 @@ job {}
     assert!(descriptors.contains(&"nix-0".to_string()));
     assert!(xdg_state.join("moco-node").join("jobs").exists());
 }
+
+#[test]
+fn loads_nix_tier2_rollback_config_and_rejects_zero_timeout() {
+    let dir = TempDir::new().expect("tempdir");
+    let cfg_path = dir.path().join("tier2.styx");
+    std::fs::write(
+        &cfg_path,
+        r#"
+node_id "hub-node"
+hub_addr "tcp://127.0.0.1:15400"
+nix {
+  enabled true
+  platform "nixos"
+  require_external_confirm true
+  rollback_timeout_secs 180
+}
+"#,
+    )
+    .expect("write tier2 config");
+
+    let cfg = DaemonConfig::load_with_env(env_map(&[(
+        "MOCO_NODE_CONFIG",
+        cfg_path.to_str().expect("utf8"),
+    )]))
+    .expect("load tier2 config");
+
+    let nix = cfg.nix.as_ref().expect("nix configured");
+    assert!(nix.require_external_confirm);
+    assert_eq!(nix.default_rollback_timeout_secs, Some(180));
+
+    let bad_path = dir.path().join("tier2-zero.styx");
+    std::fs::write(
+        &bad_path,
+        r#"
+node_id "hub-node"
+hub_addr "tcp://127.0.0.1:15400"
+nix {
+  enabled true
+  rollback_timeout_secs 0
+}
+"#,
+    )
+    .expect("write zero-timeout config");
+
+    let err = DaemonConfig::load_with_env(env_map(&[(
+        "MOCO_NODE_CONFIG",
+        bad_path.to_str().expect("utf8"),
+    )]))
+    .expect_err("rollback_timeout_secs=0 must be rejected");
+    assert!(matches!(err, ConfigError::InvalidValue { .. }));
+}

@@ -31,12 +31,34 @@ pub struct UpdateRequest {
     pub scope: UpdateScope,
     #[facet(default)]
     pub dry_build_only: bool,
+    #[facet(default, skip_serializing_if = Option::is_none)]
+    pub rollback_timeout_secs: Option<u64>,
 }
 
 /// Reply returned when a guarded `update` job is accepted and started via `moco-job`.
 #[derive(Facet, Debug, Clone, PartialEq, Eq)]
 pub struct UpdateReply {
     pub job_id: String,
+    #[facet(default, skip_serializing_if = Option::is_none)]
+    pub confirm_token: Option<String>,
+}
+
+/// Public metadata for an armed Tier 2 rollback timer awaiting confirmation.
+///
+/// Deliberately excludes `confirm_token` so retained `fleet.<node>.nix` snapshots
+/// never leak confirmation secrets.
+#[derive(Facet, Debug, Clone, PartialEq, Eq)]
+pub struct PendingRollbackInfo {
+    pub timer_unit: String,
+    pub deadline_unix_secs: u64,
+    pub require_external_confirm: bool,
+    pub previous_system: String,
+}
+
+/// Request payload for `confirm`.
+#[derive(Facet, Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmRequest {
+    pub token: String,
 }
 
 /// Metadata describing one resolved Nix generation.
@@ -62,4 +84,6 @@ pub struct NixStatus {
     pub auto_update: bool,
     #[facet(default, skip_serializing_if = Option::is_none)]
     pub active_job_id: Option<String>,
+    #[facet(default, skip_serializing_if = Option::is_none)]
+    pub pending_rollback: Option<PendingRollbackInfo>,
 }

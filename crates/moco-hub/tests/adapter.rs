@@ -860,6 +860,7 @@ async fn post_job_watcher_exits_promptly_when_publisher_trigger_closes() {
         target_sha: None,
         scope: moco_nix::UpdateScope::System,
         dry_build_only: true,
+        rollback_timeout_secs: None,
     })
     .expect("encode update");
     let raw = connector.call("update", &req).expect("start slow update");
@@ -885,4 +886,419 @@ async fn post_job_watcher_exits_promptly_when_publisher_trigger_closes() {
         &moco_job::JobId::new(reply.job_id),
         &moco_job::Caller::Console,
     );
+}
+
+#[allow(clippy::expect_used, reason = "test harness helper")]
+fn write_exec_script(path: &Path, body: &str) -> String {
+    std::fs::write(path, body).expect("write script");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod script");
+    path.to_string_lossy().into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tier2_external_confirm_flow_over_real_tcp_hub() {
+    let dir = TempDir::new().expect("tempdir");
+    let log = dir.path().join("events.log");
+    let sys_profiles = dir.path().join("profiles");
+    std::fs::create_dir_all(&sys_profiles).expect("mkdir profiles");
+
+    let prev_store =
+        "/nix/store/55555555555555555555555555555555-nixos-system-hub-27.05.20261201.eeeeeee";
+    let current_system = dir.path().join("current-system");
+    symlink(prev_store, &current_system).expect("symlink current-system");
+    symlink(prev_store, sys_profiles.join("system-40-link")).expect("symlink 40");
+
+    let build_sh = write_exec_script(
+        &dir.path().join("build.sh"),
+        &format!("#!/bin/sh\necho build >> '{}'\n", log.display()),
+    );
+    let arm_sh = write_exec_script(
+        &dir.path().join("arm.sh"),
+        &format!("#!/bin/sh\necho \"arm $1\" >> '{}'\n", log.display()),
+    );
+    let test_sh = write_exec_script(
+        &dir.path().join("test.sh"),
+        &format!("#!/bin/sh\necho test >> '{}'\n", log.display()),
+    );
+    let cancel_sh = write_exec_script(
+        &dir.path().join("cancel.sh"),
+        &format!("#!/bin/sh\necho \"cancel $1\" >> '{}'\n", log.display()),
+    );
+    let boot_sh = write_exec_script(
+        &dir.path().join("boot.sh"),
+        &format!("#!/bin/sh\necho boot >> '{}'\n", log.display()),
+    );
+
+    let hub = ServedHub::new();
+    let listener = HubListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tcp hub");
+    let addr = listener.local_addr().to_string();
+    let hub_task = tokio::spawn(listener.serve(hub));
+
+    let jobs = Arc::new(JobRegistry::ungoverned().expect("job registry"));
+    let nix_engine = Arc::new(
+        NixEngine::new(NixConfig {
+            platform: Platform::NixOS,
+            current_system: Some(current_system),
+            system_profiles_dir: Some(sys_profiles),
+            require_external_confirm: true,
+            default_rollback_timeout_secs: Some(60),
+            commands: Some(moco_nix::NixCommands {
+                system_build: vec![build_sh],
+                test_cmd: vec![test_sh],
+                boot_cmd: vec![boot_sh],
+                arm_rollback_cmd: vec![arm_sh, "{timer_unit}".into()],
+                cancel_rollback_cmd: vec![cancel_sh, "{timer_unit}".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .with_jobs(Arc::clone(&jobs)),
+    );
+
+    let (trigger, mut trigger_rx) = status_trigger_channel();
+    let nix: Arc<dyn node::connector::Connector> =
+        Arc::new(NixConnector::new("nix-0", nix_engine).with_status_trigger(trigger));
+
+    let mut connectors = Connectors::new();
+    connectors.register(Box::new(SharedConnector(Arc::clone(&nix))));
+    let descriptors = connectors.descriptors();
+    let connectors = Arc::new(connectors);
+
+    let node_id = "hub-critical-1";
+    let publisher = Arc::new(FleetStatusPublisher::new(node_id).with_cell("nix", Arc::clone(&nix)));
+
+    let endpoint = HubEndpoint(format!("tcp://{addr}"));
+    let node_cfg = NodeConfig::new(
+        NodeId(node_id.to_string()),
+        LinkLabel::stable(),
+        Some(endpoint.clone()),
+        descriptors,
+        "0.1.0-dev".to_string(),
+    )
+    .expect("node config");
+
+    let link = node::tcp::dial(&endpoint)
+        .await
+        .expect("dial ok")
+        .expect("tcp connected");
+    let connection = node::serve_and_register_with(link, &node_cfg, Arc::clone(&connectors))
+        .await
+        .expect("serve and register");
+
+    let pub_conn = connection.clone();
+    let pub_ref = Arc::clone(&publisher);
+    let pub_task = tokio::spawn(async move {
+        moco_hub::run_connected_session(
+            &pub_conn,
+            &node_cfg,
+            &pub_ref,
+            Duration::from_secs(60),
+            &mut trigger_rx,
+        )
+        .await
+    });
+
+    let consumer = consumer_tcp(&addr).await;
+    let (ev_tx, mut ev_rx) = vox::channel::<HubEvent>();
+    let sub_client = consumer.clone();
+    tokio::spawn(async move {
+        let _ = sub_client
+            .subscribe_events("fleet.".to_string(), ev_tx)
+            .await;
+    });
+
+    let nix_topic = fleet_topic(node_id, "nix");
+    // Wait for initial retained publish.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for initial retained nix status"
+        );
+        let ev = recv_event(&mut ev_rx).await;
+        if ev.topic == nix_topic {
+            break;
+        }
+    }
+
+    let target = LinkSelector::node(NodeId(node_id.to_string()));
+    let update_payload = moco_nix::wire::encode(&moco_nix::UpdateRequest {
+        target_sha: None,
+        scope: moco_nix::UpdateScope::System,
+        dry_build_only: false,
+        rollback_timeout_secs: None,
+    })
+    .expect("encode update");
+    let update_rpc = consumer
+        .route(
+            target.clone(),
+            RoutedCall {
+                connector: "nix-0".into(),
+                method: "update".into(),
+                payload: update_payload,
+            },
+        )
+        .await
+        .expect("route nix update");
+    let update_reply: moco_nix::UpdateReply =
+        moco_nix::wire::decode(&update_rpc.payload).expect("decode update reply");
+    let token = update_reply
+        .confirm_token
+        .expect("external confirm host must return confirm_token in UpdateReply");
+
+    // Observe retained `fleet.<node>.nix` showing pending_rollback WITHOUT leaking token.
+    let mut saw_pending = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !saw_pending && tokio::time::Instant::now() < deadline {
+        let ev = recv_event(&mut ev_rx).await;
+        if ev.topic == nix_topic {
+            let raw = String::from_utf8_lossy(&ev.payload);
+            assert!(
+                !raw.contains(&token),
+                "retained fleet.<node>.nix MUST NEVER leak confirm_token: {raw}"
+            );
+            let snap: NixStatus = moco_nix::wire::decode(&ev.payload).expect("decode nix snap");
+            if let Some(ref pending) = snap.pending_rollback {
+                assert!(pending.require_external_confirm);
+                assert_eq!(pending.previous_system, prev_store);
+                saw_pending = true;
+            }
+        }
+    }
+    assert!(
+        saw_pending,
+        "retained snapshot must advertise pending_rollback"
+    );
+
+    // Give moco-hub a window to prove it does NOT auto-confirm critical hosts.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mid_log = std::fs::read_to_string(&log).expect("read log before external confirm");
+    assert!(
+        !mid_log.contains("boot"),
+        "critical host must NOT auto-confirm before external confirm: {mid_log}"
+    );
+
+    // External caller invokes `nix-0` "confirm" with the token.
+    let confirm_payload =
+        moco_nix::wire::encode(&moco_nix::ConfirmRequest { token }).expect("encode confirm");
+    let confirm_rpc = consumer
+        .route(
+            target,
+            RoutedCall {
+                connector: "nix-0".into(),
+                method: "confirm".into(),
+                payload: confirm_payload,
+            },
+        )
+        .await
+        .expect("route nix confirm");
+    let confirm_reply: moco_nix::ConfirmReply =
+        moco_nix::wire::decode(&confirm_rpc.payload).expect("decode confirm reply");
+    assert!(confirm_reply.pending_rollback.is_none());
+
+    // Live subscriber receives updated retained snapshot with pending_rollback: None.
+    let mut saw_cleared = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !saw_cleared && tokio::time::Instant::now() < deadline {
+        let ev = recv_event(&mut ev_rx).await;
+        if ev.topic == nix_topic {
+            let snap: NixStatus = moco_nix::wire::decode(&ev.payload).expect("decode nix snap");
+            if snap.pending_rollback.is_none() && snap.active_job_id.is_none() {
+                saw_cleared = true;
+            }
+        }
+    }
+    assert!(
+        saw_cleared,
+        "retained snapshot must clear pending_rollback after external confirm"
+    );
+
+    let final_log = std::fs::read_to_string(&log).expect("read final log");
+    assert!(final_log.contains("cancel "), "got: {final_log}");
+    assert!(final_log.contains("boot"), "got: {final_log}");
+
+    let _ = connection.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(3), pub_task).await;
+    hub_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tier2_auto_confirm_flow_over_real_tcp_hub_for_normal_node() {
+    let dir = TempDir::new().expect("tempdir");
+    let log = dir.path().join("events.log");
+    let sys_profiles = dir.path().join("profiles");
+    std::fs::create_dir_all(&sys_profiles).expect("mkdir profiles");
+
+    let prev_store =
+        "/nix/store/66666666666666666666666666666666-nixos-system-norm-27.05.20261201.fffffff";
+    let current_system = dir.path().join("current-system");
+    symlink(prev_store, &current_system).expect("symlink current-system");
+    symlink(prev_store, sys_profiles.join("system-41-link")).expect("symlink 41");
+
+    let build_sh = write_exec_script(
+        &dir.path().join("build.sh"),
+        &format!("#!/bin/sh\necho build >> '{}'\n", log.display()),
+    );
+    let arm_sh = write_exec_script(
+        &dir.path().join("arm.sh"),
+        &format!("#!/bin/sh\necho \"arm $1\" >> '{}'\n", log.display()),
+    );
+    let test_sh = write_exec_script(
+        &dir.path().join("test.sh"),
+        &format!("#!/bin/sh\necho test >> '{}'\n", log.display()),
+    );
+    let cancel_sh = write_exec_script(
+        &dir.path().join("cancel.sh"),
+        &format!("#!/bin/sh\necho \"cancel $1\" >> '{}'\n", log.display()),
+    );
+    let boot_sh = write_exec_script(
+        &dir.path().join("boot.sh"),
+        &format!("#!/bin/sh\necho boot >> '{}'\n", log.display()),
+    );
+
+    let hub = ServedHub::new();
+    let listener = HubListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tcp hub");
+    let addr = listener.local_addr().to_string();
+    let hub_task = tokio::spawn(listener.serve(hub));
+
+    let jobs = Arc::new(JobRegistry::ungoverned().expect("job registry"));
+    let nix_engine = Arc::new(
+        NixEngine::new(NixConfig {
+            platform: Platform::NixOS,
+            current_system: Some(current_system),
+            system_profiles_dir: Some(sys_profiles),
+            require_external_confirm: false,
+            default_rollback_timeout_secs: Some(60),
+            commands: Some(moco_nix::NixCommands {
+                system_build: vec![build_sh],
+                test_cmd: vec![test_sh],
+                boot_cmd: vec![boot_sh],
+                arm_rollback_cmd: vec![arm_sh, "{timer_unit}".into()],
+                cancel_rollback_cmd: vec![cancel_sh, "{timer_unit}".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .with_jobs(Arc::clone(&jobs)),
+    );
+
+    let (trigger, mut trigger_rx) = status_trigger_channel();
+    let nix: Arc<dyn node::connector::Connector> =
+        Arc::new(NixConnector::new("nix-0", Arc::clone(&nix_engine)).with_status_trigger(trigger));
+
+    let mut connectors = Connectors::new();
+    connectors.register(Box::new(SharedConnector(Arc::clone(&nix))));
+    let descriptors = connectors.descriptors();
+    let connectors = Arc::new(connectors);
+
+    let node_id = "normal-node-1";
+    let publisher = Arc::new(FleetStatusPublisher::new(node_id).with_cell("nix", Arc::clone(&nix)));
+
+    let endpoint = HubEndpoint(format!("tcp://{addr}"));
+    let node_cfg = NodeConfig::new(
+        NodeId(node_id.to_string()),
+        LinkLabel::stable(),
+        Some(endpoint.clone()),
+        descriptors,
+        "0.1.0-dev".to_string(),
+    )
+    .expect("node config");
+
+    let link = node::tcp::dial(&endpoint)
+        .await
+        .expect("dial ok")
+        .expect("tcp connected");
+    let connection = node::serve_and_register_with(link, &node_cfg, Arc::clone(&connectors))
+        .await
+        .expect("serve and register");
+
+    let pub_conn = connection.clone();
+    let pub_ref = Arc::clone(&publisher);
+    let pub_task = tokio::spawn(async move {
+        moco_hub::run_connected_session(
+            &pub_conn,
+            &node_cfg,
+            &pub_ref,
+            Duration::from_secs(60),
+            &mut trigger_rx,
+        )
+        .await
+    });
+
+    let consumer = consumer_tcp(&addr).await;
+    let (ev_tx, mut ev_rx) = vox::channel::<HubEvent>();
+    let sub_client = consumer.clone();
+    tokio::spawn(async move {
+        let _ = sub_client
+            .subscribe_events("fleet.".to_string(), ev_tx)
+            .await;
+    });
+
+    let nix_topic = fleet_topic(node_id, "nix");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for initial retained nix status"
+        );
+        let ev = recv_event(&mut ev_rx).await;
+        if ev.topic == nix_topic {
+            break;
+        }
+    }
+
+    let target = LinkSelector::node(NodeId(node_id.to_string()));
+    let update_payload = moco_nix::wire::encode(&moco_nix::UpdateRequest {
+        target_sha: None,
+        scope: moco_nix::UpdateScope::System,
+        dry_build_only: false,
+        rollback_timeout_secs: None,
+    })
+    .expect("encode update");
+    consumer
+        .route(
+            target,
+            RoutedCall {
+                connector: "nix-0".into(),
+                method: "update".into(),
+                payload: update_payload,
+            },
+        )
+        .await
+        .expect("route nix update");
+
+    // Normal node proves hub connectivity via retained publish and auto-confirms
+    // (cancelling rollback timer, running boot, and clearing pending_rollback).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(content) = std::fs::read_to_string(&log)
+            && content.contains("boot")
+            && nix_engine.status().pending_rollback.is_none()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "normal node must auto-confirm after proving hub connectivity; log={:?}",
+            std::fs::read_to_string(&log)
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let final_log = std::fs::read_to_string(&log).expect("read final log");
+    let lines: Vec<&str> = final_log.lines().collect();
+    assert_eq!(lines.len(), 5, "expected 5 Tier 2 steps, got: {lines:?}");
+    assert_eq!(lines[0], "build");
+    assert!(lines[1].starts_with("arm "));
+    assert_eq!(lines[2], "test");
+    assert!(lines[3].starts_with("cancel "));
+    assert_eq!(lines[4], "boot");
+
+    let _ = connection.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(3), pub_task).await;
+    hub_task.abort();
 }

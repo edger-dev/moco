@@ -26,6 +26,20 @@ pub enum NixError {
     },
     /// Starting the mutation job in `moco-job` failed.
     Job(String),
+    /// A previous Tier 2 update is still awaiting rollback confirmation.
+    RollbackPending { timer_unit: String },
+    /// A Tier 2 rollback timeout of 0 seconds is invalid.
+    RollbackTimeoutInvalid { timeout_secs: u64 },
+    /// Tier 2 rollback requires resolving the current system store path first.
+    MissingPreviousSystem { path: String },
+    /// `confirm` was invoked when no Tier 2 rollback confirmation is pending.
+    NoPendingRollback,
+    /// `confirm` was invoked with an invalid confirmation token.
+    InvalidConfirmToken,
+    /// `confirm` was invoked after the rollback timer deadline elapsed.
+    ConfirmExpired { timer_unit: String },
+    /// A confirmation finalization command (`cancel_rollback` or `boot`) failed.
+    ConfirmCommandFailed { step: &'static str, detail: String },
 }
 
 impl fmt::Display for NixError {
@@ -61,6 +75,31 @@ impl fmt::Display for NixError {
                 "update scope `{scope:?}` is not supported on platform `{platform:?}`"
             ),
             NixError::Job(detail) => write!(f, "moco-job failed to start nix update: {detail}"),
+            NixError::RollbackPending { timer_unit } => write!(
+                f,
+                "refusing to start nix update: rollback timer `{timer_unit}` is still awaiting confirmation"
+            ),
+            NixError::RollbackTimeoutInvalid { timeout_secs } => write!(
+                f,
+                "invalid rollback_timeout_secs `{timeout_secs}`: must be >= 1 second"
+            ),
+            NixError::MissingPreviousSystem { path } => write!(
+                f,
+                "tier 2 rollback requires resolving current system generation at `{path}`"
+            ),
+            NixError::NoPendingRollback => {
+                write!(f, "no pending Tier 2 rollback awaiting confirmation")
+            }
+            NixError::InvalidConfirmToken => {
+                write!(f, "invalid rollback confirmation token")
+            }
+            NixError::ConfirmExpired { timer_unit } => write!(
+                f,
+                "rollback confirmation for `{timer_unit}` expired before confirmation arrived"
+            ),
+            NixError::ConfirmCommandFailed { step, detail } => {
+                write!(f, "rollback confirmation step `{step}` failed: {detail}")
+            }
         }
     }
 }

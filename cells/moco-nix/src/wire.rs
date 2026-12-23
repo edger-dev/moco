@@ -11,10 +11,12 @@ use facet::Facet;
 use crate::engine::NixEngine;
 use crate::error::NixError;
 use crate::schema::NixStatus;
-pub use crate::schema::{UpdateReply, UpdateRequest, UpdateScope};
+pub use crate::schema::{
+    ConfirmRequest, PendingRollbackInfo, UpdateReply, UpdateRequest, UpdateScope,
+};
 
 /// Methods answered by the `moco-nix` wire surface.
-pub const METHODS: &[&str] = &["status", "update", "set_auto_update"];
+pub const METHODS: &[&str] = &["status", "update", "confirm", "set_auto_update"];
 
 /// Request payload for `status`.
 #[derive(Facet, Debug, Clone, PartialEq, Eq)]
@@ -22,6 +24,9 @@ pub struct StatusRequest {}
 
 /// Reply payload for `status`.
 pub type StatusReply = NixStatus;
+
+/// Reply payload for `confirm`.
+pub type ConfirmReply = NixStatus;
 
 /// Request payload for `set_auto_update`.
 #[derive(Facet, Debug, Clone, PartialEq, Eq)]
@@ -108,6 +113,11 @@ pub fn dispatch(engine: &NixEngine, method: &str, request: &[u8]) -> Result<Vec<
             let req: UpdateRequest = read(method, request)?;
             let reply = engine.update(req)?;
             write(method, &reply)
+        }
+        "confirm" => {
+            let req: ConfirmRequest = read(method, request)?;
+            let status = engine.confirm(&req.token)?;
+            write(method, &status)
         }
         "set_auto_update" => {
             let req: SetAutoUpdateRequest = read(method, request)?;
