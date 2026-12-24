@@ -5,10 +5,12 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
 
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use moco_job::holder::HolderPaths;
 use moco_job::lens::HumanView;
 use moco_job::scope::{Caller, Scope};
 use moco_job::wire::{self, WireCaller};
@@ -29,6 +31,24 @@ fn dir(name: &str) -> PathBuf {
 
 fn holder() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_moco-pty-holder"))
+}
+
+/// Wait until the holder has made its input FIFO and opened it for reading:
+/// `start` returns before the holder has finished its own setup, so a caller
+/// must not assume the way in exists yet.
+fn wait_for_holder_ready(reg: &JobRegistry, id: &JobId) -> PathBuf {
+    let capture = reg.capture_path(id).expect("capture path");
+    let input = HolderPaths::beside(&capture).input;
+    assert!(
+        until(|| std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+            .open(&input)
+            .is_ok()),
+        "the holder never opened its input FIFO ({})",
+        input.display()
+    );
+    input
 }
 
 fn until(mut f: impl FnMut() -> bool) -> bool {
@@ -76,6 +96,7 @@ fn typed_input_reaches_a_held_terminal_job() {
         .unwrap()
         .with_pty_holder(holder());
     let id = reg.start(echo_one_line(dir("held"))).unwrap();
+    wait_for_holder_ready(&reg, &id);
     reg.input(&id, b"through the holder\n", &Caller::Console)
         .unwrap();
     assert!(
@@ -226,7 +247,7 @@ fn a_held_job_takes_input_after_a_daemon_restart() {
             .unwrap()
             .with_pty_holder(holder());
         let id = reg.start(echo_one_line(dir("restart"))).unwrap();
-        assert!(until(|| reg.screen(&id).is_ok()));
+        wait_for_holder_ready(&reg, &id);
         id
     };
     let reborn = JobRegistry::ungoverned()
@@ -256,13 +277,7 @@ fn a_plain_file_where_the_fifo_should_be_is_refused() {
         .unwrap()
         .with_pty_holder(holder());
     let id = reg.start(echo_one_line(dir("fake"))).unwrap();
-    assert!(until(|| reg.screen(&id).is_ok()));
-    let fifo = std::fs::read_dir(&state)
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.extension().is_some_and(|x| x == "input"))
-        .expect("the holder's FIFO");
+    let fifo = wait_for_holder_ready(&reg, &id);
     std::fs::remove_file(&fifo).unwrap();
     std::fs::write(&fifo, b"").unwrap();
     assert!(matches!(
