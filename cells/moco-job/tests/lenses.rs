@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use moco_job::lens::LensSource;
 use moco_job::scope::{Caller, Scope};
-use moco_job::{JobRegistry, MANIFEST_FILE};
+use moco_job::{JobError, JobRegistry, MANIFEST_FILE};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -169,6 +169,78 @@ fn a_sidecar_path_cannot_escape_the_jobs_directory() {
         "got: {err}"
     );
 
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// A sidecar path that lexically climbs out of the job's directory is refused
+/// **even when the target does not exist**. Treating `NotFound` as "not written
+/// yet" before checking confinement turns the lens into a file-existence
+/// oracle outside `cwd`, and a deep enough `TMPDIR` (Nix's sandbox) makes the
+/// relative escape resolve to nothing at all.
+#[test]
+fn an_escaping_sidecar_path_is_refused_even_when_target_is_absent() {
+    for (name, path) in [
+        ("relative", "../../../definitely-does-not-exist-outside"),
+        ("absolute", "/etc/nonexistent-sidecar"),
+    ] {
+        let ws = workspace(
+            name,
+            &format!(
+                r#"proc ({{name sneaky, argv (echo hi), machine_file "{path}", machine_format "text"}})"#
+            ),
+        );
+        let reg = registry();
+        let caller = Caller::Scoped(Scope::resolve(&ws));
+
+        let id = reg.start_named("sneaky", &caller).expect("start");
+        reg.wait(&id).expect("wait");
+
+        let err = reg
+            .machine(&id, 0)
+            .expect_err("an escaping path must be refused whether or not it exists");
+        assert!(
+            matches!(err, JobError::CwdEscape { .. }),
+            "expected an escape error for {path}, got: {err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+}
+
+/// A harmless internal `..` that stays within `cwd` is still accepted, and a
+/// symlink inside `cwd` pointing outside is still refused after canonicalize.
+#[test]
+fn an_internal_parent_dir_is_allowed_and_a_symlink_escape_is_refused() {
+    let ws = workspace(
+        "internal",
+        r#"proc ({name sneaky, argv (echo hi), machine_file "sub/../.diagnostics", machine_format "text"})"#,
+    );
+    std::fs::create_dir_all(ws.join("sub")).expect("sub");
+    std::fs::write(ws.join(".diagnostics"), "fine").expect("sidecar");
+    let reg = registry();
+    let caller = Caller::Scoped(Scope::resolve(&ws));
+    let id = reg.start_named("sneaky", &caller).expect("start");
+    reg.wait(&id).expect("wait");
+    let read = reg.machine(&id, 0).expect("read");
+    assert_eq!(read.bytes, b"fine");
+    let _ = std::fs::remove_dir_all(&ws);
+
+    let ws = workspace(
+        "symlink",
+        r#"proc ({name sneaky, argv (echo hi), machine_file "link", machine_format "text"})"#,
+    );
+    let outside = std::env::temp_dir().join(format!("moco-lens-outside-{}", std::process::id()));
+    std::fs::write(&outside, "secret").expect("outside");
+    std::os::unix::fs::symlink(&outside, ws.join("link")).expect("symlink");
+    let id = reg
+        .start_named("sneaky", &Caller::Scoped(Scope::resolve(&ws)))
+        .expect("start");
+    reg.wait(&id).expect("wait");
+    let err = reg
+        .machine(&id, 0)
+        .expect_err("a symlink out of cwd must be refused");
+    assert!(matches!(err, JobError::CwdEscape { .. }), "got: {err:?}");
+    let _ = std::fs::remove_file(&outside);
     let _ = std::fs::remove_dir_all(&ws);
 }
 

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -2860,6 +2860,44 @@ impl JobRegistry {
         // The manifest is agent-editable, so a declared path is not a licence to
         // read anything on the machine: it is resolved within the job's own
         // directory and refused if it climbs out.
+        //
+        // The lexical check comes first: `canonicalize` on a path that does not
+        // exist (`../../../etc/passwd` under a deep `TMPDIR`, or `/etc/nonexistent`)
+        // is `NotFound`, which must not be mistaken for "not written yet" — that
+        // would leak whether a file exists outside the job and let a path climb
+        // out of `cwd` entirely. A path that is absolute, or whose components
+        // ever climb above `cwd` (a leading `..`, or `a/../../x`, while an
+        // internal `sub/../file` stays inside), is refused before any syscall.
+        let declared = Path::new(&file);
+        if declared.is_absolute() {
+            return Err(JobError::CwdEscape {
+                cwd: declared.display().to_string(),
+                root: cwd.display().to_string(),
+            });
+        }
+        let mut depth = 0usize;
+        for component in declared.components() {
+            match component {
+                Component::Prefix(_) | Component::RootDir => {
+                    return Err(JobError::CwdEscape {
+                        cwd: Path::new(&file).display().to_string(),
+                        root: cwd.display().to_string(),
+                    });
+                }
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if depth == 0 {
+                        return Err(JobError::CwdEscape {
+                            cwd: Path::new(&file).display().to_string(),
+                            root: cwd.display().to_string(),
+                        });
+                    }
+                    depth -= 1;
+                }
+                Component::Normal(_) => depth += 1,
+            }
+        }
+
         let path = cwd.join(&file);
         let bytes = match path.canonicalize() {
             Ok(resolved) => {
