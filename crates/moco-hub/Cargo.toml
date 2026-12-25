@@ -14,8 +14,8 @@ workspace = true
 # Thin transport adapter: depends only on hub-protocol + node (never hub server
 # internals). Cells and moco-core stay completely free of hub dependencies.
 [dependencies]
-hub-protocol = { git = "https://github.com/edger-dev/hub", rev = "1fa090f" }
-node = { git = "https://github.com/edger-dev/hub", rev = "1fa090f" }
+hub-protocol = { git = "https://github.com/edger-dev/hub", rev = "2ca924a" }
+node = { git = "https://github.com/edger-dev/hub", rev = "2ca924a" }
 moco-repo = { path = "../../cells/moco-repo" }
 moco-nix = { path = "../../cells/moco-nix" }
 moco-incus = { path = "../../cells/moco-incus" }
@@ -24,6 +24,6 @@ tokio = { version = "1", features = ["rt", "sync", "time"] }
 vox = "0.10.0-rc.5"
 
 [dev-dependencies]
-hub = { git = "https://github.com/edger-dev/hub", rev = "1fa090f" }
+hub = { git = "https://github.com/edger-dev/hub", rev = "2ca924a" }
 tokio = { version = "1", features = ["full"] }
 tempfile = "3"
