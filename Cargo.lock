@@ -1534,6 +1534,7 @@ dependencies = [
  "facet-format 0.43.2",
  "facet-reflect 0.43.2",
  "facet-styx",
+ "libc",
  "moco-core",
  "nix",
  "vt100",

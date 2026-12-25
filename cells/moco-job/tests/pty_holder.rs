@@ -68,13 +68,9 @@ fn until(mut f: impl FnMut() -> bool) -> bool {
 }
 
 fn alive(pid: u32) -> bool {
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    let Some((_, after)) = stat.rsplit_once(')') else {
-        return false;
-    };
-    !matches!(after.split_whitespace().next(), Some("Z") | None)
+    moco_job::procfs::start_time(pid).is_some_and(|start| {
+        moco_job::procfs::liveness(pid, start) == moco_job::procfs::Liveness::Alive
+    })
 }
 
 /// **The whole point.** A terminal job and its screen both survive the daemon

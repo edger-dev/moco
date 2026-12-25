@@ -45,13 +45,9 @@ fn registry(name: &str) -> (JobRegistry, PathBuf) {
 /// merely checking that the directory exists reports a process that has already
 /// exited as still running. Exactly the trap `procfs::liveness` exists to avoid.
 fn alive(pid: u32) -> bool {
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    let Some((_, after)) = stat.rsplit_once(')') else {
-        return false;
-    };
-    !matches!(after.split_whitespace().next(), Some("Z") | None)
+    moco_job::procfs::start_time(pid).is_some_and(|start| {
+        moco_job::procfs::liveness(pid, start) == moco_job::procfs::Liveness::Alive
+    })
 }
 
 /// Wait for `f`, so a test asserts on a settled state rather than a race.
@@ -116,13 +112,14 @@ fn every_job_leads_its_own_process_group() {
         .expect("start");
 
     let pid = reg.pid_of(&id).expect("pid");
-    let pgid = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|s| {
-            let after = s.rsplit_once(')')?.1.to_string();
-            after.split_whitespace().nth(2)?.parse::<u32>().ok()
-        })
-        .expect("pgid from /proc");
+    let pgid = u32::try_from(
+        nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(
+            i32::try_from(pid).expect("pid fits i32"),
+        )))
+        .expect("pgid")
+        .as_raw(),
+    )
+    .expect("pgid fits u32");
 
     assert_eq!(
         pgid, pid,
