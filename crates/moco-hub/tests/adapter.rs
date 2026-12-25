@@ -503,6 +503,21 @@ async fn authenticated_hub_accepts_retained_snapshots_from_the_publisher_session
         .await
         .expect("serve and register under token auth");
 
+    // Early authenticated subscriber: waits for the publisher's initial retained
+    // snapshots before `late` ever connects, so `late` deterministically replays
+    // them instead of racing it for live events.
+    let early = consumer_tcp(&addr).await;
+    early.authenticate(token.into()).await.expect("auth ok");
+    let (early_tx, mut early_rx) = vox::channel::<hub_protocol::HubEvent>();
+    let early_sub = early.clone();
+    tokio::spawn(async move {
+        let _ = early_sub
+            .subscribe_events("fleet.".to_string(), early_tx)
+            .await;
+    });
+    let early_hello = recv_event(&mut early_rx).await;
+    assert_eq!(early_hello.topic, hub_protocol::SUBSCRIBED_TOPIC);
+
     let pub_conn = connection.clone();
     let pub_ref = Arc::clone(&publisher);
     let pub_cfg = node_cfg.clone();
@@ -516,6 +531,23 @@ async fn authenticated_hub_accepts_retained_snapshots_from_the_publisher_session
         )
         .await
     });
+
+    // Publisher's initial 3 retained snapshots must land before `late` connects.
+    let mut published = Vec::new();
+    for _ in 0..3 {
+        let ev = recv_event(&mut early_rx).await;
+        assert_eq!(ev.publisher.as_deref(), Some(node_id));
+        published.push(ev.topic);
+    }
+    published.sort();
+    assert_eq!(
+        published,
+        vec![
+            fleet_topic(node_id, "incus"),
+            fleet_topic(node_id, "nix"),
+            fleet_topic(node_id, "repo"),
+        ]
+    );
 
     // Late authenticated subscriber must see all three retained snapshots,
     // which proves the publisher's ConsumerApi lane got past token auth.
