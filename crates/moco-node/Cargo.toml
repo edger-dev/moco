@@ -18,8 +18,8 @@ moco-repo = { path = "../../cells/moco-repo" }
 moco-nix = { path = "../../cells/moco-nix" }
 moco-incus = { path = "../../cells/moco-incus" }
 moco-job = { path = "../../cells/moco-job" }
-hub-protocol = { git = "https://github.com/edger-dev/hub", rev = "2ca924a" }
-node = { git = "https://github.com/edger-dev/hub", rev = "2ca924a" }
+hub-protocol = { git = "https://github.com/edger-dev/hub", rev = "65837fc" }
+node = { git = "https://github.com/edger-dev/hub", rev = "65837fc" }
 facet = { workspace = true }
 facet-styx = { workspace = true }
 tokio = { version = "1", features = ["full"] }
