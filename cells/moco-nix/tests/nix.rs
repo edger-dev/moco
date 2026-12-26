@@ -943,3 +943,99 @@ fn tier2_rejects_zero_timeout_and_missing_previous_system() {
         "expected MissingPreviousSystem, got {missing_prev_err:?}"
     );
 }
+
+#[test]
+fn targeted_sudo_elevation_prefixes_only_privileged_system_commands() {
+    let flake = Path::new("/home/yjpark/.flakes");
+
+    let nixos_elevated =
+        NixCommands::defaults_for_with_elevation(Platform::NixOS, Some(flake), true);
+    assert_eq!(
+        nixos_elevated.system_build,
+        vec!["nixos-rebuild", "build", "--flake", "/home/yjpark/.flakes"],
+        "system_build must stay unprivileged"
+    );
+    assert_eq!(
+        nixos_elevated.home_manager_build,
+        vec!["home-manager", "build", "--flake", "/home/yjpark/.flakes"],
+        "home_manager_build must stay unprivileged"
+    );
+    assert_eq!(
+        nixos_elevated.home_manager_switch,
+        vec!["home-manager", "switch", "--flake", "/home/yjpark/.flakes"],
+        "home_manager_switch must stay unprivileged"
+    );
+    assert_eq!(
+        nixos_elevated.system_switch,
+        vec![
+            "sudo",
+            "-n",
+            "nixos-rebuild",
+            "switch",
+            "--flake",
+            "/home/yjpark/.flakes",
+        ]
+    );
+    assert_eq!(
+        nixos_elevated.test_cmd,
+        vec![
+            "sudo",
+            "-n",
+            "nixos-rebuild",
+            "test",
+            "--flake",
+            "/home/yjpark/.flakes",
+        ]
+    );
+    assert_eq!(
+        nixos_elevated.boot_cmd,
+        vec![
+            "sudo",
+            "-n",
+            "nixos-rebuild",
+            "boot",
+            "--flake",
+            "/home/yjpark/.flakes",
+        ]
+    );
+    assert_eq!(
+        &nixos_elevated.arm_rollback_cmd[..3],
+        &["sudo", "-n", "systemd-run"]
+    );
+    assert_eq!(
+        nixos_elevated.cancel_rollback_cmd,
+        vec!["sudo", "-n", "systemctl", "stop", "{timer_unit}"]
+    );
+
+    let nixos_plain = NixCommands::defaults_for(Platform::NixOS, Some(flake));
+    assert_eq!(
+        nixos_plain.system_switch,
+        vec!["nixos-rebuild", "switch", "--flake", "/home/yjpark/.flakes"]
+    );
+    assert_eq!(nixos_plain.arm_rollback_cmd[0], "systemd-run");
+    assert_eq!(nixos_plain.cancel_rollback_cmd[0], "systemctl");
+
+    let darwin_elevated =
+        NixCommands::defaults_for_with_elevation(Platform::Darwin, Some(flake), true);
+    assert_eq!(
+        darwin_elevated.system_build,
+        vec!["darwin-rebuild", "build", "--flake", "/home/yjpark/.flakes"]
+    );
+    assert_eq!(
+        darwin_elevated.system_switch,
+        vec![
+            "sudo",
+            "-n",
+            "darwin-rebuild",
+            "switch",
+            "--flake",
+            "/home/yjpark/.flakes",
+        ]
+    );
+    assert_eq!(darwin_elevated.home_manager_switch[0], "home-manager");
+
+    let hm_elevated =
+        NixCommands::defaults_for_with_elevation(Platform::StandaloneHM, Some(flake), true);
+    assert!(hm_elevated.system_switch.is_empty());
+    assert_eq!(hm_elevated.home_manager_switch[0], "home-manager");
+}

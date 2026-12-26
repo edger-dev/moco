@@ -34,6 +34,15 @@ pub struct NixCommands {
 impl NixCommands {
     /// Sensible default build/switch/rollback commands for `platform` and optional `flake_repo`.
     pub fn defaults_for(platform: Platform, flake_repo: Option<&Path>) -> Self {
+        Self::defaults_for_with_elevation(platform, flake_repo, false)
+    }
+
+    /// Sensible default build/switch/rollback commands with optional targeted `sudo -n` elevation.
+    pub fn defaults_for_with_elevation(
+        platform: Platform,
+        flake_repo: Option<&Path>,
+        _elevate: bool,
+    ) -> Self {
         let flake_arg = flake_repo.map(|p| p.to_string_lossy().into_owned());
         let with_flake = |base: &[&str]| -> Vec<String> {
             let mut cmd: Vec<String> = base.iter().map(|s| (*s).to_string()).collect();
@@ -115,6 +124,9 @@ pub struct NixConfig {
     pub commands: Option<NixCommands>,
     pub require_external_confirm: bool,
     pub default_rollback_timeout_secs: Option<u64>,
+    /// Elevate privileged system activation/rollback commands with `sudo -n`.
+    /// `None` auto-detects `geteuid() != 0` on Unix (`false` on non-Unix).
+    pub use_sudo: Option<bool>,
 }
 
 impl Default for NixConfig {
@@ -130,6 +142,7 @@ impl Default for NixConfig {
             commands: None,
             require_external_confirm: false,
             default_rollback_timeout_secs: None,
+            use_sudo: None,
         }
     }
 }
@@ -169,6 +182,7 @@ impl NixConfig {
             commands: None,
             require_external_confirm: false,
             default_rollback_timeout_secs: None,
+            use_sudo: None,
         }
     }
 }

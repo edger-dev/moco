@@ -60,6 +60,8 @@ pub struct NixFileConfig {
     pub require_external_confirm: Option<bool>,
     #[facet(default, skip_serializing_if = Option::is_none)]
     pub rollback_timeout_secs: Option<u64>,
+    #[facet(default, skip_serializing_if = Option::is_none)]
+    pub use_sudo: Option<bool>,
 }
 
 /// Optional `incus` section in a `moco-node` Styx config file.

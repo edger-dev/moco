@@ -329,3 +329,68 @@ nix {
     .expect_err("rollback_timeout_secs=0 must be rejected");
     assert!(matches!(err, ConfigError::InvalidValue { .. }));
 }
+
+#[test]
+fn loads_nix_use_sudo_and_resolves_flake_repo_alias() {
+    let dir = TempDir::new().expect("tempdir");
+    let cfg_path = dir.path().join("sudo-and-alias.styx");
+    std::fs::write(
+        &cfg_path,
+        r#"
+node_id "p2"
+hub_addr "tcp://127.0.0.1:15400"
+repos (
+  { name "flakes", path "/home/yjpark/.flakes", branch "main" }
+)
+nix {
+  enabled true
+  platform "nixos"
+  flake_repo "flakes"
+  use_sudo true
+}
+"#,
+    )
+    .expect("write config");
+
+    let cfg = DaemonConfig::load_with_env(env_map(&[(
+        "MOCO_NODE_CONFIG",
+        cfg_path.to_str().expect("utf8"),
+    )]))
+    .expect("load config");
+
+    let nix = cfg.nix.as_ref().expect("nix configured");
+    assert_eq!(nix.use_sudo, Some(true));
+    assert_eq!(
+        nix.flake_repo.as_deref(),
+        Some(std::path::Path::new("/home/yjpark/.flakes"))
+    );
+
+    let direct_path = dir.path().join("direct-path.styx");
+    std::fs::write(
+        &direct_path,
+        r#"
+node_id "hub"
+hub_addr "tcp://127.0.0.1:15400"
+nix {
+  enabled true
+  platform "nixos"
+  flake_repo "/var/lib/moco-node/flakes"
+  use_sudo false
+}
+"#,
+    )
+    .expect("write direct-path config");
+
+    let direct = DaemonConfig::load_with_env(env_map(&[(
+        "MOCO_NODE_CONFIG",
+        direct_path.to_str().expect("utf8"),
+    )]))
+    .expect("load direct-path config");
+
+    let direct_nix = direct.nix.as_ref().expect("nix configured");
+    assert_eq!(direct_nix.use_sudo, Some(false));
+    assert_eq!(
+        direct_nix.flake_repo.as_deref(),
+        Some(std::path::Path::new("/var/lib/moco-node/flakes"))
+    );
+}
