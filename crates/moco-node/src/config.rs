@@ -266,7 +266,7 @@ impl DaemonConfig {
 
         let proxy_env = file.proxy_env;
 
-        let repos = file
+        let repos: Vec<RepoConfig> = file
             .repos
             .into_iter()
             .map(|r| RepoConfig {
