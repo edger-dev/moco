@@ -4,6 +4,8 @@
 //! implements: 5da5011c4a641588948428b8324df01b955067a49634ee470748222aeb911422@5da5011c4a641588948428b8324df01b955067a49634ee470748222aeb911422
 //! implements: d3b7c5cd439c7e4144a4bd150dbb56fd24993bcbbbd83a7f3ab7fdf4075bb6dc@d3b7c5cd439c7e4144a4bd150dbb56fd24993bcbbbd83a7f3ab7fdf4075bb6dc
 //! implements: 47bb6cfaad791a407e8338324d0b3dc2cb9aff30d17e770ced0f08865bb67631@47bb6cfaad791a407e8338324d0b3dc2cb9aff30d17e770ced0f08865bb67631
+//! implements: 269c7493facfb3b2ee50d347a4d209b428dd97d577a933619c709fc476a149cf@269c7493facfb3b2ee50d347a4d209b428dd97d577a933619c709fc476a149cf
+//! task: 95e6077ba068917c088851538cab2b04d45306f1876a98f1746c2348693cde2d@95e6077ba068917c088851538cab2b04d45306f1876a98f1746c2348693cde2d
 //! task: 5de81807ed449492944380b7075d8b50c8f146235ae42addfa673bbd66a14189@83d377332b86047ccc561ec9828ed228e8f8904bcb040872f7c43e07a517e461
 //! task: b74b56cd5f3847cbdcd74117416e646289c8701a637d55dddd1cc69a89580fb8@fd7e05fe03c56534dc8eb03f566a78bfea766083fbc709d2f3b2c7df978fb1b6
 //! task: 200c52fd3dfb2652b283566ca7f8710d295b325463314f42fc1fcc2500219ed5@5fcfeafd74b68dfda6b0fe9029f90f6a4372f5e8e1249dbb2519a6d5fd4030b4
@@ -322,7 +324,15 @@ impl NixEngine {
         }
 
         let cmds = self.config.commands.clone().unwrap_or_else(|| {
-            NixCommands::defaults_for(self.config.platform, self.config.flake_repo.as_deref())
+            let elevate = self
+                .config
+                .use_sudo
+                .unwrap_or_else(crate::config::current_euid_is_non_root);
+            NixCommands::defaults_for_with_elevation(
+                self.config.platform,
+                self.config.flake_repo.as_deref(),
+                elevate,
+            )
         });
 
         if let Some(timeout_secs) = tier2_timeout {

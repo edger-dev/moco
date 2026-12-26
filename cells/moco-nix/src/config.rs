@@ -3,9 +3,11 @@
 //! implements: 5da5011c4a641588948428b8324df01b955067a49634ee470748222aeb911422@5da5011c4a641588948428b8324df01b955067a49634ee470748222aeb911422
 //! implements: d3b7c5cd439c7e4144a4bd150dbb56fd24993bcbbbd83a7f3ab7fdf4075bb6dc@d3b7c5cd439c7e4144a4bd150dbb56fd24993bcbbbd83a7f3ab7fdf4075bb6dc
 //! implements: 47bb6cfaad791a407e8338324d0b3dc2cb9aff30d17e770ced0f08865bb67631@47bb6cfaad791a407e8338324d0b3dc2cb9aff30d17e770ced0f08865bb67631
+//! implements: 269c7493facfb3b2ee50d347a4d209b428dd97d577a933619c709fc476a149cf@269c7493facfb3b2ee50d347a4d209b428dd97d577a933619c709fc476a149cf
 //! task: 5de81807ed449492944380b7075d8b50c8f146235ae42addfa673bbd66a14189@83d377332b86047ccc561ec9828ed228e8f8904bcb040872f7c43e07a517e461
 //! task: b74b56cd5f3847cbdcd74117416e646289c8701a637d55dddd1cc69a89580fb8@fd7e05fe03c56534dc8eb03f566a78bfea766083fbc709d2f3b2c7df978fb1b6
 //! task: 200c52fd3dfb2652b283566ca7f8710d295b325463314f42fc1fcc2500219ed5@5fcfeafd74b68dfda6b0fe9029f90f6a4372f5e8e1249dbb2519a6d5fd4030b4
+//! task: 95e6077ba068917c088851538cab2b04d45306f1876a98f1746c2348693cde2d@95e6077ba068917c088851538cab2b04d45306f1876a98f1746c2348693cde2d
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -38,10 +40,15 @@ impl NixCommands {
     }
 
     /// Sensible default build/switch/rollback commands with optional targeted `sudo -n` elevation.
+    ///
+    /// When `elevate` is true, prefixes only privileged system activation and rollback
+    /// commands (`system_switch`, `test_cmd`, `boot_cmd`, `arm_rollback_cmd`,
+    /// `cancel_rollback_cmd`) with `sudo -n`. Build and Home Manager commands always
+    /// remain unprivileged.
     pub fn defaults_for_with_elevation(
         platform: Platform,
         flake_repo: Option<&Path>,
-        _elevate: bool,
+        elevate: bool,
     ) -> Self {
         let flake_arg = flake_repo.map(|p| p.to_string_lossy().into_owned());
         let with_flake = |base: &[&str]| -> Vec<String> {
@@ -51,6 +58,17 @@ impl NixCommands {
                 cmd.push(flake.clone());
             }
             cmd
+        };
+        let maybe_sudo = |mut cmd: Vec<String>| -> Vec<String> {
+            if elevate && !cmd.is_empty() {
+                let mut prefixed = Vec::with_capacity(cmd.len() + 2);
+                prefixed.push("sudo".to_string());
+                prefixed.push("-n".to_string());
+                prefixed.append(&mut cmd);
+                prefixed
+            } else {
+                cmd
+            }
         };
 
         let (
@@ -63,26 +81,26 @@ impl NixCommands {
         ) = match platform {
             Platform::NixOS => (
                 with_flake(&["nixos-rebuild", "build"]),
-                with_flake(&["nixos-rebuild", "switch"]),
-                with_flake(&["nixos-rebuild", "test"]),
-                with_flake(&["nixos-rebuild", "boot"]),
-                vec![
+                maybe_sudo(with_flake(&["nixos-rebuild", "switch"])),
+                maybe_sudo(with_flake(&["nixos-rebuild", "test"])),
+                maybe_sudo(with_flake(&["nixos-rebuild", "boot"])),
+                maybe_sudo(vec![
                     "systemd-run".to_string(),
                     "--unit".to_string(),
                     "{timer_unit}".to_string(),
                     "--on-active={timeout_secs}s".to_string(),
                     "{previous_system}/bin/switch-to-configuration".to_string(),
                     "switch".to_string(),
-                ],
-                vec![
+                ]),
+                maybe_sudo(vec![
                     "systemctl".to_string(),
                     "stop".to_string(),
                     "{timer_unit}".to_string(),
-                ],
+                ]),
             ),
             Platform::Darwin => (
                 with_flake(&["darwin-rebuild", "build"]),
-                with_flake(&["darwin-rebuild", "switch"]),
+                maybe_sudo(with_flake(&["darwin-rebuild", "switch"])),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -215,4 +233,16 @@ fn detect_home_manager_profile() -> Option<PathBuf> {
     }
 
     xdg_candidate.or(per_user_candidate)
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code, reason = "POSIX geteuid(2) has no safe stdlib wrapper")]
+pub(crate) fn current_euid_is_non_root() -> bool {
+    // SAFETY: geteuid(2) is always safe to call and cannot fail.
+    unsafe { libc::geteuid() != 0 }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn current_euid_is_non_root() -> bool {
+    false
 }

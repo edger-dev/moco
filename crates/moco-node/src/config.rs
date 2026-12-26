@@ -5,6 +5,8 @@
 //! implements: d3b7c5cd439c7e4144a4bd150dbb56fd24993bcbbbd83a7f3ab7fdf4075bb6dc@d3b7c5cd439c7e4144a4bd150dbb56fd24993bcbbbd83a7f3ab7fdf4075bb6dc
 //! implements: 11ddfa047ae1d944bf72e67523b40dfdb3ac815811286415104e3f34124f944c@11ddfa047ae1d944bf72e67523b40dfdb3ac815811286415104e3f34124f944c
 //! implements: 47bb6cfaad791a407e8338324d0b3dc2cb9aff30d17e770ced0f08865bb67631@47bb6cfaad791a407e8338324d0b3dc2cb9aff30d17e770ced0f08865bb67631
+//! implements: 269c7493facfb3b2ee50d347a4d209b428dd97d577a933619c709fc476a149cf@269c7493facfb3b2ee50d347a4d209b428dd97d577a933619c709fc476a149cf
+//! task: 95e6077ba068917c088851538cab2b04d45306f1876a98f1746c2348693cde2d@95e6077ba068917c088851538cab2b04d45306f1876a98f1746c2348693cde2d
 //! task: 5de81807ed449492944380b7075d8b50c8f146235ae42addfa673bbd66a14189@e50aafdc5d0b23830f8aa82cd8ace0d63dca2656c695d82a5d071015fe5be204
 //! task: b74b56cd5f3847cbdcd74117416e646289c8701a637d55dddd1cc69a89580fb8@fd7e05fe03c56534dc8eb03f566a78bfea766083fbc709d2f3b2c7df978fb1b6
 //! task: 200c52fd3dfb2652b283566ca7f8710d295b325463314f42fc1fcc2500219ed5@5fcfeafd74b68dfda6b0fe9029f90f6a4372f5e8e1249dbb2519a6d5fd4030b4
@@ -297,9 +299,15 @@ impl DaemonConfig {
                     resolved.home_manager_profile = Some(PathBuf::from(hm));
                 }
                 if let Some(flake) = n.flake_repo {
-                    resolved.flake_repo = Some(PathBuf::from(flake));
+                    let resolved_flake = repos
+                        .iter()
+                        .find(|r| r.name == flake)
+                        .map(|r| PathBuf::from(&r.path))
+                        .unwrap_or_else(|| PathBuf::from(flake));
+                    resolved.flake_repo = Some(resolved_flake);
                 }
                 resolved.auto_update = n.auto_update;
+                resolved.use_sudo = n.use_sudo;
                 if let Some(require_external_confirm) = n.require_external_confirm {
                     resolved.require_external_confirm = require_external_confirm;
                 }
